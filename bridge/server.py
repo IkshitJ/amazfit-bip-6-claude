@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""Claude Watch bridge.
+
+A small HTTP server on your computer (macOS, Windows or Linux) that sits
+between Claude Code and the watch:
+
+  Claude Code hooks  --POST /hook-------> |        | <--GET  /status-- phone (watch relay)
+  status line script --POST /statusline-> | bridge | <--POST /say----- phone (watch relay)
+
+/hook and /statusline only accept connections from this computer (loopback).
+/status, /say, /audio and /settings are for the phone on the same Wi-Fi and
+need the secret token. Standard library only, Python 3.8+ (speech-to-text
+also needs the faster-whisper package).
+"""
+import getpass
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import base64
+import datetime
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOME = os.path.expanduser("~/.claude/watch-bridge")
+CONFIG_PATH = os.path.join(HOME, "config.json")
+STATE_PATH = os.path.join(HOME, "state.json")
+
+DEFAULT_CONFIG = {
+    "port": 8765,
+    "token": "",
+    # A session that claims to be working but has been silent this long is
+    # treated as idle (an interrupted turn fires no Stop hook).
+    "stale_seconds": 900,
+    # Speech-to-text for watch recordings (runs on this computer).
+    "whisper_model": "small",
+    "voice_language": "en",
+    # "+" on the watch starts a new chat. "ide": a new Claude tab in your
+    # editor, opened through `ide_link`, where you can watch it. "background": a
+    # `claude --bg` session with no window (also the fallback when the IDE
+    # does not answer). The three settings below it are for "background":
+    # empty path = found on PATH or in ~/.local/bin, empty dir = the folder of
+    # the session the watch is currently showing.
+    "new_chat_where": "ide",
+    # VS Code; for another editor change the first part, e.g. "cursor://" or
+    # "windsurf://".
+    "ide_link": "vscode://anthropic.claude-code/open",
+    "claude_path": "",
+    "new_chat_dir": "",
+    "new_chat_flags": [],
+}
+
+# What the watch's Settings screen may change here, and the values it may pick.
+WATCH_SETTINGS = {
+    "new_chat_where": ("ide", "background"),
+    "voice_language": ("en", "auto", "es", "fr", "de", "it", "pt", "hi", "ja", "zh", "ko", "ru", "nl"),
+}
+
+LOCK = threading.Lock()
+NEW_CHAT = threading.Lock()    # one new chat is opened at a time
+WAKE = threading.Condition()   # guards the maps below
+INBOX = {}        # session_id -> watch messages not yet handed to Claude
+WAITERS = {}      # session_id -> number of wait.sh hooks currently parked
+GENERATION = {}   # session_id -> id of the newest waiter (older ones stand down)
+PENDING = {}      # first message waiting for the IDE tab opened for it (guarded by WAKE)
+SESSIONS = {}  # session_id -> dict
+USAGE = {}     # latest rate-limit info from the status line
+
+
+def load_config():
+    os.makedirs(HOME, exist_ok=True)
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH) as f:
+            cfg.update(json.load(f))
+    if not cfg["token"]:
+        cfg["token"] = secrets.token_hex(8)
+    save_config(cfg)
+    return cfg
+
+
+def replace_file(tmp, path):
+    """os.replace, retried: on Windows it fails while another process (a hook,
+    antivirus, the search indexer) has the file open for a moment."""
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
+def save_config(cfg):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    replace_file(tmp, CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def watch_settings(cfg, changes=None):
+    """Read, and optionally change, the settings the watch can see."""
+    changes = {k: v for k, v in (changes or {}).items() if k in WATCH_SETTINGS and v in WATCH_SETTINGS[k]}
+    if changes:
+        with LOCK:
+            # Start from the file, so hand edits made since the bridge started survive.
+            try:
+                with open(CONFIG_PATH) as f:
+                    on_disk = json.load(f)
+            except (OSError, ValueError):
+                on_disk = dict(cfg)
+            on_disk.update(changes)
+            save_config(on_disk)
+            cfg.update(changes)         # only once it is saved
+    return {key: cfg.get(key) for key in WATCH_SETTINGS}
+
+
+def open_link(link):
+    """Open a URL with whatever this system uses for links."""
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/open", link], capture_output=True, timeout=10)
+    elif os.name == "nt":
+        os.startfile(link)  # noqa: the Windows equivalent of `open`
+    else:
+        env = dict(os.environ)
+        if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+            # Started by systemd before the desktop: borrow the session's display.
+            try:
+                out = subprocess.run(["systemctl", "--user", "show-environment"],
+                                     capture_output=True, text=True, timeout=5).stdout
+                for line in out.splitlines():
+                    key, _, value = line.partition("=")
+                    if key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                        env.setdefault(key, value)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        subprocess.run(["xdg-open", link], capture_output=True, timeout=10, env=env)
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            data = json.load(f)
+        SESSIONS.update(data.get("sessions", {}))
+        USAGE.update(data.get("usage", {}))
+    except (OSError, ValueError):
+        pass
+
+
+def save_state():
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"sessions": SESSIONS, "usage": USAGE}, f)
+    try:
+        replace_file(tmp, STATE_PATH)
+    except OSError as e:          # state is a cache: never let saving it break a hook
+        print("could not save state: %r" % (e,), flush=True)
+
+
+def clip(text, n):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def tool_label(name, tool_input):
+    """Short human description of a tool call, for a small screen."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    if name == "Bash":
+        return clip(ti.get("description") or ti.get("command") or "Running a command", 60)
+    if name in ("Edit", "Write", "NotebookEdit"):
+        return "Editing " + os.path.basename(ti.get("file_path") or ti.get("notebook_path") or "a file")
+    if name == "Read":
+        return "Reading " + os.path.basename(ti.get("file_path") or "a file")
+    if name in ("Grep", "Glob"):
+        return "Searching the code"
+    if name in ("WebSearch", "WebFetch"):
+        return "Searching the web"
+    if name in ("Agent", "Task"):
+        return clip("Agent: " + (ti.get("description") or "working"), 60)
+    if name.startswith("mcp__"):
+        return clip("Using " + name.split("__")[1], 60)
+    return clip("Using " + name, 60)
+
+
+def apply_hook(ev):
+    """Fold one Claude Code hook event into the per-session state."""
+    sid = ev.get("session_id")
+    name = ev.get("hook_event_name")
+    if not sid or not name:
+        return
+    now = time.time()
+    with LOCK:
+        if name == "SessionEnd":
+            SESSIONS.pop(sid, None)
+            save_state()
+            with WAKE:                          # release this session's waiter
+                GENERATION[sid] = GENERATION.get(sid, 0) + 1
+                INBOX.pop(sid, None)
+                WAKE.notify_all()
+            return
+        if name == "SessionStart" and sid not in SESSIONS:
+            with WAKE:
+                if PENDING.get("text") and not PENDING.get("sid"):
+                    # The tab the watch asked for: its waiter (wait.sh) will
+                    # collect the message and wake Claude with it.
+                    PENDING["sid"] = sid
+                    INBOX.setdefault(sid, []).append(PENDING["text"])
+                    WAKE.notify_all()
+        s = SESSIONS.setdefault(sid, {"state": "idle", "detail": "", "since": now})
+        s["cwd"] = ev.get("cwd") or s.get("cwd", "")
+        s["updated"] = now
+        prev = s["state"]
+
+        def setstate(state, detail):
+            if state != prev:
+                s["since"] = now
+            s["state"] = state
+            s["detail"] = detail
+
+        if name == "SessionStart":
+            # A resumed or compacted session keeps whatever it was doing.
+            if prev not in ("working", "needs"):
+                setstate("idle", "")
+        elif name == "UserPromptSubmit":
+            s["prompt"] = clip(ev.get("prompt"), 80)
+            setstate("working", "Thinking")
+        elif name == "PreToolUse":
+            tool = ev.get("tool_name", "")
+            if tool == "AskUserQuestion":
+                qs = (ev.get("tool_input") or {}).get("questions") or [{}]
+                setstate("needs", clip(qs[0].get("question") or "Claude has a question", 140))
+            else:
+                setstate("working", tool_label(tool, ev.get("tool_input")))
+        elif name == "PostToolUse":
+            setstate("working", "Thinking")
+        elif name == "PermissionRequest":
+            setstate("needs", clip("Allow: " + tool_label(ev.get("tool_name", ""), ev.get("tool_input")), 140))
+        elif name == "Notification":
+            if ev.get("notification_type") in ("permission_prompt", "elicitation_dialog"):
+                if prev != "needs":  # keep the more specific text if we already have it
+                    setstate("needs", clip(ev.get("message") or "Claude needs you", 140))
+        elif name == "Stop":
+            setstate("done", clip(ev.get("last_assistant_message"), 160))
+        elif name == "StopFailure":
+            setstate("needs", clip(ev.get("error") or ev.get("message") or "Claude hit an error", 140))
+        save_state()
+
+
+def apply_statusline(data):
+    rl = data.get("rate_limits") or {}
+    with LOCK:
+        USAGE.clear()
+        for key in ("five_hour", "seven_day"):
+            w = rl.get(key)
+            if isinstance(w, dict) and w.get("used_percentage") is not None:
+                USAGE[key] = {"pct": round(float(w["used_percentage"])), "resets_at": w.get("resets_at")}
+        ctx = (data.get("context_window") or {}).get("used_percentage")
+        if ctx is not None:
+            USAGE["context_pct"] = round(float(ctx))
+        USAGE["model"] = (data.get("model") or {}).get("display_name", "")
+        USAGE["updated"] = time.time()
+        save_state()
+
+
+def cached_usage():
+    """Usage limits as Claude Code last fetched them for its own /usage screen.
+
+    The status line (the documented source) does not run inside the IDE
+    extension, so this cache in ~/.claude.json is what the watch normally gets.
+    Returns ({window: {pct, resets_at}}, fetched_epoch_seconds).
+    """
+    try:
+        with open(os.path.expanduser("~/.claude.json")) as f:
+            cache = json.load(f).get("cachedUsageUtilization") or {}
+    except (OSError, ValueError):
+        return {}, 0
+    out = {}
+    for key in ("five_hour", "seven_day"):
+        w = (cache.get("utilization") or {}).get(key)
+        if isinstance(w, dict) and w.get("utilization") is not None:
+            try:
+                resets = datetime.datetime.fromisoformat(w["resets_at"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                resets = None
+            out[key] = {"pct": round(float(w["utilization"])), "resets_at": resets}
+    return out, (cache.get("fetchedAtMs") or 0) / 1000.0
+
+
+def ago(seconds):
+    if seconds < 90:
+        return "just now"
+    if seconds < 5400:
+        return "%dm ago" % round(seconds / 60)
+    return "%dh ago" % round(seconds / 3600)
+
+
+def active_session(cfg):
+    """The session the watch talks about: the most recently active one."""
+    if not SESSIONS:
+        return None, None
+    sid = max(SESSIONS, key=lambda k: SESSIONS[k].get("updated", 0))
+    return sid, SESSIONS[sid]
+
+
+def until(ts, now):
+    """'2h 05m' until an epoch-seconds reset time."""
+    try:
+        left = int(float(ts) - now)
+    except (TypeError, ValueError):
+        return ""
+    if left <= 0:
+        return "now"
+    d, rem = divmod(left, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return "%dd %dh" % (d, h)
+    if h:
+        return "%dh %02dm" % (h, m)
+    return "%dm" % m
+
+
+def status_payload(cfg):
+    now = time.time()
+    with LOCK:
+        sid, s = active_session(cfg)
+        usage = {}
+        cached, fetched = cached_usage()
+        live = {k: USAGE[k] for k in ("five_hour", "seven_day") if k in USAGE}
+        # Use whichever source is newer: the status line or Claude Code's cache.
+        windows, when = (live, USAGE.get("updated", 0)) if live and USAGE.get("updated", 0) >= fetched else (cached, fetched)
+        for key, w in windows.items():
+            if w.get("resets_at") and float(w["resets_at"]) < now:
+                # The window has rolled over since these numbers were read.
+                usage[key] = {"pct": 0, "resets_in": ""}
+            else:
+                usage[key] = {"pct": w["pct"], "resets_in": until(w.get("resets_at"), now)}
+        if "context_pct" in USAGE:
+            usage["context_pct"] = USAGE["context_pct"]
+        usage["model"] = USAGE.get("model", "")
+        usage["as_of"] = ago(now - when) if windows else ""
+        if not s:
+            return {"state": "idle", "detail": "No Claude session yet", "project": "", "elapsed": 0, "usage": usage}
+        state = s["state"]
+        detail = s.get("detail", "")
+        if state == "working" and now - s.get("updated", now) > cfg["stale_seconds"]:
+            state, detail = "idle", "No activity for a while"
+        return {
+            "state": state,
+            "detail": detail,
+            "project": os.path.basename(s.get("cwd", "").rstrip("/")),
+            "prompt": s.get("prompt", ""),
+            "elapsed": int(now - s.get("since", now)),
+            "usage": usage,
+        }
+
+
+def say(cfg, text):
+    """Queue `text` for the active Claude session.
+
+    Each session keeps a background hook (wait.py) parked on /wait; handing it
+    the text makes Claude Code wake that session with it. Nothing is typed or
+    clicked in the IDE, so a message can never land in the wrong place.
+    """
+    text = " ".join(text.split())
+    if not text:
+        return {"ok": False, "error": "Empty message"}
+    with LOCK:                      # SESSIONS is guarded by LOCK (taken before WAKE, as in apply_hook)
+        sid, s = active_session(cfg)
+        working = bool(s) and s.get("state") == "working"
+    if not sid:
+        return {"ok": False, "error": "No Claude chat is open on the computer"}
+    with WAKE:
+        listening = WAITERS.get(sid, 0) > 0
+        if not listening and not working:
+            # No waiter and no turn in progress that would start one.
+            return {"ok": False, "error": "Claude isn't listening yet: send it one message on the computer first"}
+        INBOX.setdefault(sid, []).append(text)
+        WAKE.notify_all()
+    return {"ok": True, "queued": not listening}
+
+
+def claude_binary(cfg):
+    for path in (cfg.get("claude_path"), shutil.which("claude.exe") if os.name == "nt" else None,
+                 shutil.which("claude"), os.path.expanduser("~/.local/bin/claude"),
+                 os.path.expanduser("~/.local/bin/claude.exe")):
+        if path and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def new_chat_in_ide(cfg, text):
+    """Open a new Claude tab in the IDE and hand it `text` as its first message.
+
+    The link only opens an empty tab. The tab's session then announces itself
+    here (SessionStart hook) and parks a waiter like every session does; the
+    message is delivered through that waiter, so nothing is typed or clicked.
+    Returns None when no new session appears (IDE closed, link not handled).
+    """
+    with NEW_CHAT:                       # one at a time: PENDING holds a single message
+        with WAKE:
+            PENDING.clear()
+            PENDING["text"] = text
+        try:
+            open_link(cfg["ide_link"])
+            deadline = time.time() + 15
+            with WAKE:
+                while not PENDING.get("sid") and time.time() < deadline:
+                    WAKE.wait(deadline - time.time())
+                sid = PENDING.get("sid")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print("ide link error: %r" % (e,), flush=True)
+            sid = None
+        finally:
+            with WAKE:
+                PENDING.clear()
+    if not sid:
+        return None
+    with LOCK:
+        folder = SESSIONS.get(sid, {}).get("cwd", "")
+    print("new chat in IDE: session %s" % sid[:8], flush=True)
+    return {"ok": True, "new": True, "project": os.path.basename(folder.rstrip("/"))}
+
+
+def new_chat(cfg, text):
+    """Start a new chat with `text` as its first message: a tab in the IDE, or
+    failing that a background Claude session.
+
+    Either way it shows up on the watch like any other session (its hooks
+    report here), and because it becomes the most recent one, the next Speak
+    goes to it. Background ones: `claude agents` lists them on the computer and
+    `claude attach <id>` opens one.
+    """
+    text = " ".join(text.split())
+    if not text:
+        return {"ok": False, "error": "Empty message"}
+    if cfg.get("new_chat_where") == "ide":
+        result = new_chat_in_ide(cfg, text)
+        if result:
+            return result
+        print("no new IDE tab appeared; starting a background chat instead", flush=True)
+    binary = claude_binary(cfg)
+    if not binary:
+        return {"ok": False, "error": "Can't find the claude command on the computer"}
+    with LOCK:
+        _, s = active_session(cfg)
+        folder = cfg.get("new_chat_dir") or (s or {}).get("cwd") or ""
+    if not os.path.isdir(folder):
+        folder = os.path.expanduser("~")
+    # Started at login this process has a bare environment; Claude needs the
+    # user name to find its sign-in, and must not think it is a child session.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+    try:
+        user = getpass.getuser()
+        env.setdefault("USER", user)
+        env.setdefault("LOGNAME", user)
+    except Exception:
+        pass
+    if binary.lower().endswith((".cmd", ".bat")):
+        # Windows runs these through cmd.exe, which would act on these characters.
+        text = re.sub(r'[\"%^&|<>!]', " ", text)
+    cmd = [binary, "--bg", "-n", clip(text, 40)] + list(cfg.get("new_chat_flags") or []) + ["--", text]
+    try:
+        out = subprocess.run(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("new chat error: %r" % (e,), flush=True)
+        return {"ok": False, "error": "Could not start a new chat"}
+    found = re.search(r"backgrounded \S+ (\w+)", out.stdout)
+    if out.returncode != 0 or not found:
+        print("new chat failed (%d): %s %s" % (out.returncode, out.stdout.strip(), out.stderr.strip()), flush=True)
+        return {"ok": False, "error": clip("New chat: " + (out.stderr.strip() or out.stdout.strip() or "failed"), 110)}
+    print("new chat %s in %s" % (found.group(1), folder), flush=True)
+    return {"ok": True, "new": True, "project": os.path.basename(folder.rstrip("/"))}
+
+
+def wait_for_message(sid, timeout=1200):
+    """Long-poll used by wait.sh. Returns {"text": ...}, {} on timeout, or
+    {"stop": true} when this waiter should exit (a newer one took over, or the
+    session ended)."""
+    deadline = time.time() + timeout
+    with WAKE:
+        GENERATION[sid] = mine = GENERATION.get(sid, 0) + 1
+        WAITERS[sid] = WAITERS.get(sid, 0) + 1
+        WAKE.notify_all()                      # lets an older waiter see it was replaced
+        try:
+            while True:
+                if GENERATION.get(sid) != mine:
+                    return {"stop": True}
+                if INBOX.get(sid):
+                    return {"text": "\n\n".join(INBOX.pop(sid))}
+                left = deadline - time.time()
+                if left <= 0:
+                    return {}
+                WAKE.wait(left)
+        finally:
+            WAITERS[sid] -= 1
+
+
+def hear(cfg, b64, fresh=False):
+    """Transcribe a watch recording and send the words to Claude: to the
+    current session, or as the first message of a new one when `fresh`."""
+    try:
+        raw = base64.b64decode(b64)
+    except ValueError:
+        return {"ok": False, "error": "Bad recording"}
+    with open(os.path.join(HOME, "last-recording.opus"), "wb") as f:   # kept for troubleshooting
+        f.write(raw)
+    try:
+        import voice
+        if not voice.ready():
+            return {"ok": False, "error": "Speech-to-text is still starting up (first run downloads it). Try again in a minute."}
+        language = cfg.get("voice_language")
+        text, seconds = voice.transcribe(raw, cfg["whisper_model"], None if language == "auto" else language)
+    except Exception as e:  # missing library, undecodable audio: tell the watch why
+        print("voice error: %r" % (e,), flush=True)
+        return {"ok": False, "error": clip("Could not transcribe: %s" % e, 110)}
+    print("heard %.1fs: %s" % (seconds, text), flush=True)
+    if not text:
+        return {"ok": False, "error": "Didn't catch that"}
+    result = (new_chat if fresh else say)(cfg, text)
+    result["text"] = clip(text, 120)
+    return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ClaudeWatchBridge/1.0"
+    cfg = {}
+
+    def log_message(self, fmt, *args):
+        # Log only requests from other devices (the phone), not the local hooks.
+        if not self._is_local():
+            print("%s %s %s" % (time.strftime("%H:%M:%S"), self.client_address[0], fmt % args), flush=True)
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 8_000_000:
+            return None
+        raw = self.rfile.read(n) if n else b""
+        try:
+            return json.loads(raw or b"{}")
+        except ValueError:
+            return None
+
+    def _is_local(self):
+        return self.client_address[0] in ("127.0.0.1", "::1")
+
+    def _authed(self, query):
+        given = self.headers.get("X-Token") or (query.get("t") or [""])[0]
+        return secrets.compare_digest(given, self.cfg["token"])
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/status":
+            if not self._authed(q):
+                return self._send(401, {"error": "bad token"})
+            return self._send(200, status_payload(self.cfg))
+        if u.path == "/settings":
+            if not self._authed(q):
+                return self._send(401, {"error": "bad token"})
+            return self._send(200, watch_settings(self.cfg))
+        if u.path == "/wait":
+            if not self._is_local():
+                return self._send(403, {"error": "local only"})
+            return self._send(200, wait_for_message((q.get("session") or [""])[0]))
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        data = self._body()
+        if data is None:
+            return self._send(400, {"error": "bad json"})
+        if u.path in ("/hook", "/statusline"):
+            if not self._is_local():
+                return self._send(403, {"error": "local only"})
+            (apply_hook if u.path == "/hook" else apply_statusline)(data)
+            return self._send(200, {})
+        if u.path == "/say":
+            if not self._authed(q):
+                return self._send(401, {"error": "bad token"})
+            send = new_chat if data.get("new") else say
+            return self._send(200, send(self.cfg, str(data.get("text", ""))[:2000]))
+        if u.path == "/audio":
+            if not self._authed(q):
+                return self._send(401, {"error": "bad token"})
+            return self._send(200, hear(self.cfg, str(data.get("b64", "")), bool(data.get("new"))))
+        if u.path == "/settings":
+            if not self._authed(q):
+                return self._send(401, {"error": "bad token"})
+            return self._send(200, watch_settings(self.cfg, data if isinstance(data, dict) else {}))
+        self._send(404, {"error": "not found"})
+
+
+class Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR would let a second bridge share the port and
+    # split the traffic; there, insist on having the port to ourselves.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def main():
+    cfg = load_config()
+    if "--show-config" in sys.argv:
+        print(json.dumps(cfg, indent=2))
+        return
+    if "--log" in sys.argv:
+        # Started without a console (Windows, Linux autostart): log to a file.
+        log = open(sys.argv[sys.argv.index("--log") + 1], "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stderr = log
+    load_state()
+    Handler.cfg = cfg
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+    def warm():  # load the speech model now so the first spoken command is quick
+        try:
+            import voice
+            voice.model(cfg["whisper_model"])
+            print("speech model ready", flush=True)
+        except Exception as e:
+            print("speech model not available: %r" % (e,), flush=True)
+    threading.Thread(target=warm, daemon=True).start()
+    try:
+        httpd = Server(("0.0.0.0", cfg["port"]), Handler)
+    except OSError as e:
+        print("Port %d is busy (is the bridge already running?): %s" % (cfg["port"], e), flush=True)
+        time.sleep(30)          # don't let a service manager restart us in a tight loop
+        sys.exit(1)
+    with open(os.path.join(HOME, "bridge.pid"), "w") as f:   # lets the installer stop us
+        f.write(str(os.getpid()))
+    httpd.daemon_threads = True
+    print("Claude Watch bridge on port %d" % cfg["port"], flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
