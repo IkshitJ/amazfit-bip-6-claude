@@ -4,6 +4,7 @@
 // nothing here signs in to Claude.
 import { createWidget, widget, prop, align, text_style } from '@zos/ui'
 import { BasePage } from '@zeppos/zml/base-page'
+import { stayOpen } from '../utils/stay'
 import { box, pick, s } from '../utils/layout'
 
 const TOP = -90            // 12 o'clock (0 is 3 o'clock)
@@ -50,6 +51,7 @@ Page(
     state: { timer: null },
 
     build() {
+      stayOpen()
       createWidget(widget.TEXT, {
         ...box(L.heading), text: 'Usage', color: 0xffffff,
         align_h: align.CENTER_H, align_v: align.CENTER_V,

@@ -6,6 +6,7 @@ import { createWidget, widget, prop, align, text_style } from '@zos/ui'
 import { push } from '@zos/router'
 import { showToast } from '@zos/interaction'
 import { BasePage } from '@zeppos/zml/base-page'
+import { stayOpen } from '../utils/stay'
 import { box, pick } from '../utils/layout'
 import * as prefs from '../utils/prefs'
 
@@ -23,6 +24,7 @@ Page(
     state: { y: 0, remote: null },
 
     build() {
+      stayOpen()
       createWidget(widget.TEXT, {
         ...box({ ...C.heading, text_size: 28 }), text: 'Settings', color: 0xffffff,
         align_h: align.CENTER_H, align_v: align.CENTER_V,

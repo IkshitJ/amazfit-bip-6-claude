@@ -15,6 +15,7 @@ import { create, id, codec } from '@zos/media'
 import { readFileSync, rmSync } from '@zos/fs'
 import { setPageBrightTime, resetPageBrightTime } from '@zos/display'
 import { BasePage } from '@zeppos/zml/base-page'
+import { stayOpen } from '../utils/stay'
 import { box, pick } from '../utils/layout'
 import * as prefs from '../utils/prefs'
 
@@ -77,6 +78,7 @@ Page(
     },
 
     build() {
+      stayOpen()
       this.state.dead = false
       // Text first, so that if anything below fails the reason shows on screen.
       this.project = createWidget(widget.TEXT, {

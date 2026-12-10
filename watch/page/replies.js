@@ -5,6 +5,7 @@ import { createWidget, widget, align, text_style } from '@zos/ui'
 import { back } from '@zos/router'
 import { showToast } from '@zos/interaction'
 import { BasePage } from '@zeppos/zml/base-page'
+import { stayOpen } from '../utils/stay'
 import { box, pick } from '../utils/layout'
 import { DEFAULT_REPLIES } from '../utils/prefs'
 
@@ -23,6 +24,7 @@ Page(
     },
 
     build() {
+      stayOpen()
       const fresh = this.state.fresh
       createWidget(widget.TEXT, {
         ...box({ ...C.heading, text_size: 26 }), text: fresh ? 'Start a new chat' : 'Quick reply',
