@@ -2,16 +2,88 @@
 // so every request from the watch page is relayed from here to the bridge on
 // the computer (same Wi-Fi).
 import { BaseSideService } from '@zeppos/zml/base-side'
-import { DEFAULT_HOST, DEFAULT_TOKEN } from './config'
+import * as config from './config'
 
+const { DEFAULT_HOST, DEFAULT_TOKEN } = config
+// Older generated config.js files have no BACKUP_HOSTS (e.g. "my-mac.local:8765").
+const BACKUP_HOSTS = config.BACKUP_HOSTS || []
 const REPLY_SLOTS = 6
+const store = () => settings.settingsStorage
+
+function userHost() {
+  return (store().getItem('host') || DEFAULT_HOST).trim()
+}
 
 function bridge() {
-  // Values typed into the app's settings page in the Zepp app win over the
-  // ones baked in at build time.
-  const host = (settings.settingsStorage.getItem('host') || DEFAULT_HOST).trim()
-  const token = (settings.settingsStorage.getItem('token') || DEFAULT_TOKEN).trim()
+  // The address last found by `discover` (the computer's Wi-Fi address can
+  // change after a restart) wins; then the one typed into the app's settings
+  // page in the Zepp app; then the one baked in at build time.
+  const host = (store().getItem('found_host') || userHost()).trim()
+  const token = (store().getItem('token') || DEFAULT_TOKEN).trim()
   return { host, token }
+}
+
+// ---- Finding the computer again after its address changed ----
+
+function port(host) {
+  const m = /:(\d+)$/.exec(host)
+  return m ? m[1] : '8765'
+}
+
+function subnet(host) {
+  const m = /^(\d+\.\d+\.\d+)\.\d+(:\d+)?$/.exec(host)
+  return m ? m[1] : null
+}
+
+let searching = null    // the discovery in progress, if any
+let lastScan = 0        // when the whole network was last searched in vain
+const SCAN_COOLDOWN = 60000
+
+// Does `host` answer as our bridge with our token?
+function probe(fetchFn, host, token, timeout) {
+  return fetchFn({ url: 'http://' + host + '/status', method: 'GET', timeout,
+                   headers: { 'X-Token': token } })
+    .then((res) => {
+      const body = typeof res.body === 'string' ? JSON.parse(res.body) : res.body
+      if (res.status === 200 && body && body.state) return host
+      throw new Error('not the bridge')
+    })
+}
+
+function firstOf(fetchFn, hosts, token, timeout) {
+  return new Promise((resolve) => {
+    let left = hosts.length
+    if (!left) return resolve(null)
+    hosts.forEach((h) => probe(fetchFn, h, token, timeout)
+      .then((ok) => { resolve(ok) }, () => { if (--left === 0) resolve(null) }))
+  })
+}
+
+// Try the known names first, then every address on the same /24 network,
+// in small batches so the phone isn't flooded. Remembers what answers.
+function discover(fetchFn) {
+  if (searching) return searching
+  const { host, token } = bridge()
+  const p = port(host)
+  const known = [host, userHost(), DEFAULT_HOST].concat(BACKUP_HOSTS)
+    .filter((h, i, all) => h && all.indexOf(h) === i)
+  searching = firstOf(fetchFn, known, token, 3000).then((found) => {
+    if (found || Date.now() - lastScan < SCAN_COOLDOWN) return found
+    const nets = known.map(subnet).filter((n, i, all) => n && all.indexOf(n) === i)
+    const candidates = []
+    nets.forEach((n) => { for (let i = 1; i < 255; i++) candidates.push(n + '.' + i + ':' + p) })
+    const batch = (start) => start >= candidates.length
+      ? Promise.resolve(null)
+      : firstOf(fetchFn, candidates.slice(start, start + 32), token, 1500)
+        .then((f) => f || batch(start + 32))
+    return batch(0).then((f) => { lastScan = f ? 0 : Date.now(); return f })
+  }).then((found) => {
+    if (found && found !== bridge().host) store().setItem('found_host', found)
+    return found
+  }).catch(() => null)
+  const done = () => { searching = null }
+  searching.then(done, done)
+  return searching
 }
 
 // Your own quick replies from the settings page (empty = the watch's defaults).
@@ -30,7 +102,12 @@ AppSideService(
     onRun() {},
     onDestroy() {},
 
-    callBridge(path, method, payload, timeout) {
+    // A new address typed into the settings page replaces the one found earlier.
+    onSettingsChange(e) {
+      if (e && e.key === 'host') store().removeItem('found_host')
+    },
+
+    send(path, method, payload, timeout) {
       const { host, token } = bridge()
       const options = {
         url: 'http://' + host + path,
@@ -42,6 +119,19 @@ AppSideService(
       return this.fetch(options).then((res) =>
         typeof res.body === 'string' ? JSON.parse(res.body) : res.body,
       )
+    },
+
+    // If the computer can't be reached, look for it (its address may have
+    // changed) and, when found somewhere else, retry once there. Messages and
+    // recordings are retried too: a failed connection means nothing arrived.
+    callBridge(path, method, payload, timeout) {
+      return this.send(path, method, payload, timeout).catch((e) => {
+        const before = bridge().host
+        return discover(this.fetch.bind(this)).then((found) => {
+          if (!found || found === before) throw e
+          return this.send(path, method, payload, timeout)
+        })
+      })
     },
 
     onRequest(req, res) {

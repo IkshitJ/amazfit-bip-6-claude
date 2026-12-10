@@ -19,7 +19,8 @@ AppSettingsPage({
       Section({ title: 'Computer (the bridge)' }, [
         field('host', 'Address (ip:port)', 'e.g. 192.168.1.20:8765'),
         field('token', 'Token', 'shown at the end of the setup'),
-        note('Only needed if your computer got a new address since the app was installed. '
+        note('Usually not needed: if your computer gets a new address (for example after a restart), '
+          + 'the app finds it again on its own. Fill these in only if that fails. '
           + 'To see the current address and token, run the setup on the computer with --show '
           + '(Mac/Linux: python3 setup.py --show, Windows: py setup.py --show).'),
       ]),
