@@ -6,6 +6,7 @@ import { createWidget, widget, prop, align, text_style } from '@zos/ui'
 import { BasePage } from '@zeppos/zml/base-page'
 import { stayOpen } from '../utils/stay'
 import { box, pick, s } from '../utils/layout'
+import { ask, picked, pageOpened } from '../utils/ask'
 
 const TOP = -90            // 12 o'clock (0 is 3 o'clock)
 const FILL_MS = 800
@@ -52,6 +53,7 @@ Page(
 
     build() {
       stayOpen()
+      pageOpened()
       createWidget(widget.TEXT, {
         ...box(L.heading), text: 'Usage', color: 0xffffff,
         align_h: align.CENTER_H, align_v: align.CENTER_V,
@@ -89,7 +91,7 @@ Page(
           this.rows[key].fill = fill
         })
       } catch (e) {}
-      this.request({ method: 'status' }, { timeout: 9000 })
+      ask(this, 'status', { usage: 1, session: picked() }, 9000)
         .then((data) => this.show(data))
         .catch(() => this.note.setProperty(prop.TEXT, 'Phone not connected'))
     },
@@ -122,7 +124,7 @@ Page(
       if (usage.context_pct != null) parts.push('context ' + usage.context_pct + '%')
       if (usage.as_of) parts.push('Updated ' + usage.as_of)
       const any = usage.five_hour || usage.seven_day
-      this.note.setProperty(prop.TEXT, any ? parts.join('  ·  ') : 'No usage numbers yet. Run /usage in Claude Code once.')
+      this.note.setProperty(prop.TEXT, any ? parts.join('  ·  ') : 'No recent usage numbers. Run /usage in Claude Code.')
       this.fill(targets)
     },
 

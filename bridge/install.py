@@ -12,9 +12,17 @@ Works on macOS, Windows and Linux:
 
 Safe to run again. `install.py --uninstall` removes all of it except the
 folder in ~/.claude/watch-bridge.
+
+`install.py --bluetooth` (macOS) also builds and starts the helper that lets the
+watch connect to this Mac directly, without the phone. Later runs keep it up to
+date; `--no-bluetooth` removes only that.
+
+`install.py --usage` sends live usage numbers to the watch even if you have a
+status line of your own, which stays on screen.
 """
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -24,15 +32,19 @@ import time
 SRC = os.path.dirname(os.path.abspath(__file__))
 DEST = os.path.expanduser(os.path.join("~", ".claude", "watch-bridge"))
 SETTINGS = os.path.expanduser(os.path.join("~", ".claude", "settings.json"))
-FILES = ("server.py", "voice.py", "hooklib.py", "hook.py", "wait.py", "statusline.py")
+FILES = ("server.py", "voice.py", "hooklib.py", "hook.py", "wait.py", "approve.py", "statusline.py")
 OLD_FILES = ("hook.sh", "wait.sh", "statusline.sh")      # from earlier versions
 EVENTS = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-          "PermissionRequest", "Notification", "Stop", "StopFailure"]
+          "PermissionRequest", "Notification", "Stop", "StopFailure", "PostModelSwitch"]
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
 
 LABEL = "com.claude.watchbridge"
 PLIST = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LABEL)
+STATUS_BEFORE = os.path.join(DEST, "statusline-before.json")
+BT_LABEL = "local.claude-remote.bluetooth"
+BT_PLIST = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % BT_LABEL)
+BT_APP = os.path.join(DEST, "Claude Remote Bluetooth.app")
 UNIT_NAME = "claude-watch-bridge.service"
 UNIT = os.path.expanduser("~/.config/systemd/user/" + UNIT_NAME)
 DESKTOP = os.path.expanduser("~/.config/autostart/claude-watch-bridge.desktop")
@@ -85,6 +97,9 @@ def edit_settings(install):
             if ev in ("SessionStart", "Stop"):
                 # Parks in the background and wakes the session when the watch sends something.
                 entries.append({"hooks": [{"type": "command", "command": command("wait.py"), "asyncRewake": True}]})
+            if ev == "PermissionRequest":
+                # Waits for Approve / Deny on the watch; returns at once unless that setting is on.
+                entries.append({"hooks": [{"type": "command", "command": command("approve.py"), "timeout": 630}]})
         if entries:
             hooks[ev] = entries
         else:
@@ -92,13 +107,25 @@ def edit_settings(install):
     if not hooks:
         settings.pop("hooks")
     ours = slash(DEST) in slash((settings.get("statusLine") or {}).get("command", ""))
-    if install and (ours or "statusLine" not in settings):
+    if install and ours:
+        settings["statusLine"]["command"] = command("statusline.py")
+    elif install and "statusLine" not in settings:
         settings["statusLine"] = {"type": "command", "command": command("statusline.py"), "refreshInterval": 60}
+    elif install and "--usage" in sys.argv and settings["statusLine"].get("command"):
+        # Ours passes the numbers on, then runs and shows the user's own.
+        with open(STATUS_BEFORE, "w", encoding="utf-8") as f:
+            json.dump(settings["statusLine"], f, indent=2)
+        settings["statusLine"] = dict(settings["statusLine"], command=command("statusline.py"))
     elif install:
-        print("NOTE: you already have a Claude Code status line, so it was left alone.\n"
-              "      Usage numbers still reach the watch from Claude Code's own cache.")
+        print("NOTE: you already have a Claude Code status line, so it was left alone. The watch\n"
+              "      then only has the usage numbers of your last /usage. For live numbers, run\n"
+              "      this again with --usage: your own status line stays on screen.")
     elif ours:
         settings.pop("statusLine")
+        if os.path.exists(STATUS_BEFORE):
+            with open(STATUS_BEFORE, encoding="utf-8") as f:
+                settings["statusLine"] = json.load(f)
+            os.remove(STATUS_BEFORE)
     os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
     with open(SETTINGS, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2)
@@ -177,6 +204,41 @@ def mac_service(install):
         f.write(body)
     time.sleep(0.5)
     run("/bin/launchctl", "bootstrap", "gui/" + uid, PLIST)
+
+
+def bluetooth_service(install):
+    """The Mac's Bluetooth helper: built here from bridge/bluetooth, started at login."""
+    uid = str(os.getuid())
+    run("/bin/launchctl", "bootout", "gui/%s/%s" % (uid, BT_LABEL))
+    if not install:
+        if os.path.exists(BT_PLIST):
+            os.remove(BT_PLIST)
+        shutil.rmtree(BT_APP, ignore_errors=True)
+        return True
+    src = os.path.join(SRC, "bluetooth")
+    code = [os.path.join(src, f) for f in ("frames.swift", "main.swift")]
+    contents = os.path.join(BT_APP, "Contents")
+    binary = os.path.join(contents, "MacOS", "ClaudeRemoteBluetooth")
+    newest = max(os.path.getmtime(f) for f in code + [os.path.join(src, "Info.plist")])
+    # Only when it changed: macOS asks for Bluetooth access again after every rebuild.
+    if not os.path.exists(binary) or os.path.getmtime(binary) < newest:
+        os.makedirs(os.path.dirname(binary), exist_ok=True)
+        shutil.copyfile(os.path.join(src, "Info.plist"), os.path.join(contents, "Info.plist"))
+        for cmd in (["swiftc", "-O", "-o", binary] + code, ["codesign", "--force", "--sign", "-", BT_APP]):
+            r = run(*cmd)
+            if not r or r.returncode != 0:
+                print("Could not build the Bluetooth helper. It needs Apple's command line tools: xcode-select --install\n"
+                      + (r.stderr[-500:] if r else ""))
+                shutil.rmtree(BT_APP, ignore_errors=True)
+                return False
+    log = os.path.join(DEST, "bluetooth.log")
+    os.makedirs(os.path.dirname(BT_PLIST), exist_ok=True)
+    with open(BT_PLIST, "wb") as f:
+        plistlib.dump({"Label": BT_LABEL, "ProgramArguments": [binary], "RunAtLoad": True, "KeepAlive": True,
+                       "StandardOutPath": log, "StandardErrorPath": log}, f)
+    time.sleep(0.5)
+    run("/bin/launchctl", "bootstrap", "gui/" + uid, BT_PLIST)
+    return True
 
 
 def windows_startup_folder():
@@ -346,6 +408,8 @@ def install():
 
 def uninstall():
     service(False)
+    if MAC:
+        bluetooth_service(False)
     edit_settings(False)
     print("Removed the hooks, status line and start-at-login entry.\n%s was left in place." % DEST)
 
@@ -354,7 +418,15 @@ def main():
     if "--uninstall" in sys.argv:
         uninstall()
         return
+    if "--no-bluetooth" in sys.argv:
+        if MAC:
+            bluetooth_service(False)
+        print("Removed the Bluetooth helper.")
+        return
     ok = install()
+    if MAC and ("--bluetooth" in sys.argv or os.path.exists(BT_PLIST)):
+        if bluetooth_service(True):
+            print("Bluetooth helper running. If macOS asks, allow Bluetooth.")
     address, token = bridge_info()
     print("Bridge %s.\n  Address : %s\n  Token   : %s" % ("running" if ok else "installed", address, token))
     if in_wsl():

@@ -139,22 +139,30 @@ AppSideService(
       if (req instanceof ArrayBuffer || ArrayBuffer.isView(req)) {
         // Its first byte says where it goes: 1 = start a new chat, 0 = current one.
         const bytes = Buffer.from(req)
-        this.callBridge('/audio', 'POST', { b64: bytes.slice(1).toString('base64'), new: bytes[0] === 1 }, 95000)
+        // Then the length of the chat's id, and the id (none = the latest chat).
+        const at = 2 + bytes[1]
+        const session = bytes.slice(2, at).toString() || undefined
+        this.callBridge('/audio', 'POST', { b64: bytes.slice(at).toString('base64'), new: bytes[0] === 1, session }, 95000)
           .then((data) => res(null, data, { dataType: 'json' }))
           .catch((e) => res(null, { ok: false, error: 'Computer: ' + ((e && e.message) || 'not reachable') }, { dataType: 'json' }))
         return
       }
       if (req.method === 'status') {
-        this.callBridge('/status', 'GET')
+        const picked = req.params && req.params.session
+        this.callBridge('/status' + (picked ? '?session=' + encodeURIComponent(picked) : ''), 'GET')
           .then((data) => res(null, data.error ? { state: 'offline', detail: 'Wrong token: check app settings' } : data))
           .catch((e) => res(null, { state: 'offline', detail: 'Computer ' + bridge().host + ': ' + ((e && e.message) || 'not reachable') }))
       } else if (req.method === 'say') {
-        this.callBridge('/say', 'POST', { text: req.params.text, new: !!req.params.fresh }, req.params.fresh ? 80000 : 0)
+        this.callBridge('/say', 'POST', { text: req.params.text, new: !!req.params.fresh, session: req.params.session }, req.params.fresh ? 80000 : 0)
           .then((data) => res(null, data))
           .catch(() => res(null, { ok: false, error: 'Computer not reachable' }))
       } else if (req.method === 'settings_get' || req.method === 'settings_set') {
         const set = req.method === 'settings_set'
         this.callBridge('/settings', set ? 'POST' : 'GET', set ? req.params : null)
+          .then((data) => res(null, data))
+          .catch(() => res(null, { error: 'Computer not reachable' }))
+      } else if (['sessions', 'answer', 'read', 'question'].indexOf(req.method) >= 0) {
+        this.callBridge('/rpc', 'POST', { method: req.method, params: req.params })
           .then((data) => res(null, data))
           .catch(() => res(null, { error: 'Computer not reachable' }))
       } else if (req.method === 'replies') {

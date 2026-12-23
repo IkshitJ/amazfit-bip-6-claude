@@ -7,6 +7,10 @@ talk back to it, without touching the keyboard.
 - **Speak to Claude**: tap Speak, say what you want, and it goes into your chat
 - **Start a new chat** by voice with the **+** button
 - **Quick replies**: "Yes, go ahead", "Continue"... in one tap
+- **All your chats**: tap the project name to see every open Claude chat, with its model and effort level, and pick one
+- **Read the whole answer**: tap the picture or the text under it, then scroll
+- **Answer Claude's multiple-choice questions** with a tap
+- **Approve or deny** permission prompts from the watch (off until you turn it on in Settings)
 - **Usage rings** for your 5-hour and weekly limits
 - **Buzzes** when Claude finishes or needs you
 - **Settings on the watch**: vibration, battery saving, voice language and more
@@ -185,11 +189,14 @@ bridge/   the computer side (Python, standard library only)
   hook.py        Claude Code hook: forwards events to the bridge
   wait.py        asyncRewake hook: wakes a Claude session with a watch message
   statusline.py  status line: passes usage limits to the bridge
+  approve.py     PermissionRequest hook: waits for Approve / Deny, or the answer to a question, from the watch
+  bluetooth/     the Mac's Bluetooth helper (Swift), passes watch requests to /rpc
   voice.py       re-wraps the watch's Opus packets as Ogg, transcribes with faster-whisper
   install.py     installs hooks + start-at-login (launchd / Startup folder / systemd)
 watch/    the Zepp OS app (API 3.0+)
-  page/          index (main), usage, settings, replies
-  utils/         layout.js (round/square scaling), prefs.js (settings)
+  page/          index (main), sessions, approve, usage, settings, replies
+  utils/         layout.js (round/square scaling), prefs.js (settings),
+                 link.js (Bluetooth), ask.js (Bluetooth or phone)
   app-side/      runs in the Zepp phone app, relays to the bridge
   setting/       the settings page inside the Zepp phone app
   assets/        common.s (square, 390 wide) and common.r (round, 480 wide)
@@ -199,6 +206,17 @@ tools/
   screen_assets.py   makes the round-screen images and the gear button
 setup.py   the guided setup that ties it together
 ```
+
+### Without the phone (Mac only)
+
+`python3 bridge/install.py --bluetooth` builds and starts a small helper that the
+watch connects to directly. Open the app on the watch once and accept the pairing
+on both sides. The watch uses Bluetooth when the Mac is in range and the phone
+otherwise. Speak then uses the watch's own dictation, which still needs the phone
+nearby; if your watch has none, set **Speak button uses** to **Keyboard** or
+**Quick replies**. On a computer managed by your company, ask IT first.
+The helper keeps an icon in the Dock: without one, macOS broadcasts too rarely for
+the watch to find it. `--no-bluetooth` removes the helper.
 
 Manual steps, if you prefer: `python3 bridge/install.py`, then
 `python3 tools/install_watch.py --watch "Amazfit Bip 6"`.
