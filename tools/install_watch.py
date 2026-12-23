@@ -23,6 +23,9 @@ import webbrowser
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bridge"))
+from install import lan_ip  # noqa: E402
+
 WATCH = os.path.join(ROOT, "watch")
 QR_PATH = os.path.join(ROOT, "install-qr.png")
 BRIDGE_CONFIG = os.path.expanduser(os.path.join("~", ".claude", "watch-bridge", "config.json"))
@@ -46,17 +49,6 @@ def say(text=""):
 def fail(text):
     say("\n" + text)
     sys.exit(1)
-
-
-def lan_ip():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("192.0.2.1", 9))      # picks the network card that reaches the internet; sends nothing
-        return sock.getsockname()[0]
-    except OSError:
-        return ""
-    finally:
-        sock.close()
 
 
 def write_config():

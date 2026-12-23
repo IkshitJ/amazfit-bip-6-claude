@@ -15,6 +15,7 @@ folder in ~/.claude/watch-bridge.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -250,17 +251,33 @@ def service(install):
 
 # ---- main ---------------------------------------------------------------------
 
+def mac_card_ips():
+    """Addresses of this Mac's real network cards, Wi-Fi first (a VPN is not one)."""
+    def out(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    ports = re.findall(r"Hardware Port: (.+)\nDevice: (\S+)", out("networksetup", "-listallhardwareports"))
+    ports.sort(key=lambda p: p[0] != "Wi-Fi")
+    ips = [out("ipconfig", "getifaddr", device).strip() for _, device in ports]
+    return [ip for ip in ips if ip and not ip.startswith("169.254.")]
+
+
 def lan_ip():
     """Address of the network card that reaches the internet (nothing is sent)."""
     import socket
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("192.0.2.1", 9))
-        return sock.getsockname()[0]
+        ip = sock.getsockname()[0]
     except OSError:
-        return ""
+        ip = ""
     finally:
         sock.close()
+    # With a VPN on, that is the VPN's address, which the phone can't reach.
+    cards = mac_card_ips() if MAC else []
+    return cards[0] if cards and ip not in cards else ip
 
 
 def in_wsl():
