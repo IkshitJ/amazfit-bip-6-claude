@@ -8,6 +8,7 @@ import { BasePage } from '@zeppos/zml/base-page'
 import { stayOpen } from '../utils/stay'
 import { box, pick } from '../utils/layout'
 import { DEFAULT_REPLIES } from '../utils/prefs'
+import { ask, pageOpened } from '../utils/ask'
 
 const C = pick(
   { x: 80, w: 320, top: 76, heading: { x: 120, y: 22, w: 240, h: 44 } },
@@ -17,14 +18,19 @@ const BLUE = 0x6ea8ff
 
 Page(
   BasePage({
-    state: { fresh: false, sending: false, shown: false, gone: false, fallback: null },
+    state: { fresh: false, session: undefined, sending: false, shown: false, gone: false, fallback: null },
 
     onInit(params) {
-      try { this.state.fresh = !!JSON.parse(params || '{}').fresh } catch (e) {}
+      try {
+        const p = JSON.parse(params || '{}')
+        this.state.fresh = !!p.fresh
+        this.state.session = p.session
+      } catch (e) {}
     },
 
     build() {
       stayOpen()
+      pageOpened()
       const fresh = this.state.fresh
       createWidget(widget.TEXT, {
         ...box({ ...C.heading, text_size: 26 }), text: fresh ? 'Start a new chat' : 'Quick reply',
@@ -69,12 +75,12 @@ Page(
       this.state.sending = true
       const fresh = this.state.fresh
       showToast({ content: fresh ? 'Starting new chat…' : 'Sending…' })
-      this.request({ method: 'say', params: { text, fresh } }, { timeout: fresh ? 85000 : 20000 })
+      ask(this, 'say', { text, fresh, session: this.state.session }, fresh ? 85000 : 20000)
         .then((r) => {
           showToast({ content: r && r.ok ? (fresh ? 'New chat started' : 'Sent to Claude') : (r && r.error) || 'Could not send' })
           if (r && r.ok) setTimeout(() => { if (!this.state.gone) back() }, 1200)
         })
-        .catch(() => showToast({ content: 'Phone not connected' }))
+        .catch(() => showToast({ content: 'No answer: check the chat before sending again' }))
         .finally(() => { this.state.sending = false })
     },
   }),
