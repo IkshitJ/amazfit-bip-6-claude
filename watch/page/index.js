@@ -245,7 +245,11 @@ Page(
       // screen on "Connecting" forever.
       const deadline = setTimeout(() => finish(this.offline('no reply')), 10000)
       ask(this, 'status', { session: picked() }, 9000)
-        .then((data) => { clearTimeout(deadline); finish(data || {}) })
+        .then((data) => {
+          clearTimeout(deadline)
+          if (data && data.state === 'offline' && !data.trouble) data.trouble = this.offline('').trouble
+          finish(data || {})
+        })
         .catch((e) => {
           clearTimeout(deadline)
           const why = String((e && (e.reason || e.message)) || 'not connected')

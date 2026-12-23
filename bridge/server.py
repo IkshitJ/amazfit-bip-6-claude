@@ -1005,7 +1005,8 @@ def main():
             print("speech model not available: %r" % (e,), flush=True)
     threading.Thread(target=warm, daemon=True).start()
     try:
-        httpd = Server(("0.0.0.0", cfg["port"]), Handler)
+        # Without Wi-Fi only this computer can connect: the hooks and the Bluetooth helper.
+        httpd = Server(("127.0.0.1" if cfg.get("wifi") == "off" else "0.0.0.0", cfg["port"]), Handler)
     except OSError as e:
         print("Port %d is busy (is the bridge already running?): %s" % (cfg["port"], e), flush=True)
         time.sleep(30)          # don't let a service manager restart us in a tight loop
@@ -1013,7 +1014,7 @@ def main():
     with open(os.path.join(HOME, "bridge.pid"), "w") as f:   # lets the installer stop us
         f.write(str(os.getpid()))
     httpd.daemon_threads = True
-    print("Claude Watch bridge on port %d" % cfg["port"], flush=True)
+    print("Claude Watch bridge on port %d, Wi-Fi %s" % (cfg["port"], cfg.get("wifi", "on")), flush=True)
     httpd.serve_forever()
 
 

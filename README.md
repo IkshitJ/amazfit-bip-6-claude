@@ -82,6 +82,8 @@ is turned into text **on your computer**, offline.
 The crab hammers away while Claude works. When Claude finishes or needs you
 (for example to approve something), the watch buzzes.
 
+With the Bluetooth link on a Mac, see [Daily use](docs/daily-use.md).
+
 ### Settings on the watch
 
 Tap the **gear**, then tap any row to change it:
@@ -169,13 +171,19 @@ Remove the app from the watch in the Zepp app.
 
 ## Privacy and security
 
-- Nothing leaves your home network, apart from what Claude Code itself sends.
-  Speech-to-text runs on your computer.
+- Recordings from **Speak** become text on your computer. Dictation uses the
+  service of the watch instead.
+- Zepp receives a copy of your watch app, with the token in it, when you create
+  the QR code. Do not share the QR code.
 - The bridge only accepts requests that carry a secret token, created on your
   computer during setup. The token is built into your copy of the watch app
   and is never committed to git.
-- Traffic between phone and computer is plain HTTP on your local network, so
-  use it on networks you trust (your home Wi-Fi, not public Wi-Fi).
+- **Bluetooth (Mac):** the link is encrypted. Wi-Fi is off by default when you
+  install with `--bluetooth`. The bridge then accepts no connections from the
+  network, and the phone does not contact the computer.
+- **Wi-Fi:** traffic between phone and computer is plain HTTP, and it includes the
+  token. If the phone cannot find the computer, it tries each address on the
+  local network. Use it only on networks you trust.
 - Messages from the watch go straight into your Claude chat, as if you had typed them.
 
 ---
@@ -211,8 +219,8 @@ setup.py   the guided setup that ties it together
 
 `python3 bridge/install.py --bluetooth` builds and starts a small helper that the
 watch connects to directly. Open the app on the watch once and accept the pairing
-on both sides. The watch uses Bluetooth when the Mac is in range and the phone
-otherwise. Speak then uses the watch's own dictation, which still needs the phone
+on both sides. This also turns Wi-Fi off and makes a new token, so install the watch
+app again. To keep Wi-Fi as a second route, add `--wifi`. Speak then uses the watch's own dictation, which still needs the phone
 nearby; if your watch has none, set **Speak button uses** to **Keyboard** or
 **Quick replies**. On a computer managed by your company, ask IT first.
 The helper keeps an icon in the Dock: without one, macOS broadcasts too rarely for

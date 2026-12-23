@@ -41,7 +41,7 @@ export function pickChat(id) { shared().picked = id }
 export function openQuestion() { return shared().question }
 export function setQuestion(q) { shared().question = q }
 
-const SAFE_TO_REPEAT = ['status', 'sessions', 'settings_get', 'read', 'question']
+const SAFE_TO_REPEAT = ['status', 'sessions', 'settings_get', 'read', 'read_ask', 'question']
 
 export function ask(page, method, params, timeout) {
   const viaPhone = () => page.request({ method, params }, { timeout })
@@ -65,6 +65,11 @@ export function ask(page, method, params, timeout) {
       }
       sent.then(
         (r) => {
+          // Wi-Fi is off: only Bluetooth can answer, so give it time to connect.
+          if (r && r.wifi === false && !direct) {
+            setTimeout(() => failed(() => resolve(r)), Math.max(0, (timeout || 9000) - 2000))
+            return
+          }
           if (r && (r.error || r.state === 'offline')) return failed(() => resolve(r))
           clearInterval(look)
           resolve(r)

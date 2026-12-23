@@ -7,6 +7,8 @@ import * as config from './config'
 const { DEFAULT_HOST, DEFAULT_TOKEN } = config
 // Older generated config.js files have no BACKUP_HOSTS (e.g. "my-mac.local:8765").
 const BACKUP_HOSTS = config.BACKUP_HOSTS || []
+// Off: this phone never contacts the computer, so the token never goes over Wi-Fi.
+const WIFI = config.WIFI !== false
 const REPLY_SLOTS = 6
 const store = () => settings.settingsStorage
 
@@ -135,6 +137,10 @@ AppSideService(
     },
 
     onRequest(req, res) {
+      if (!WIFI && req.method !== 'replies') {
+        const why = 'Bluetooth is not connected'
+        return res(null, req.method === 'status' ? { state: 'offline', detail: why, wifi: false } : { ok: false, error: why, wifi: false }, { dataType: 'json' })
+      }
       // A voice recording arrives as raw bytes rather than a JSON request.
       if (req instanceof ArrayBuffer || ArrayBuffer.isView(req)) {
         // Its first byte says where it goes: 1 = start a new chat, 0 = current one.
@@ -161,7 +167,7 @@ AppSideService(
         this.callBridge('/settings', set ? 'POST' : 'GET', set ? req.params : null)
           .then((data) => res(null, data))
           .catch(() => res(null, { error: 'Computer not reachable' }))
-      } else if (['sessions', 'answer', 'read', 'question'].indexOf(req.method) >= 0) {
+      } else if (['sessions', 'answer', 'read', 'read_ask', 'question'].indexOf(req.method) >= 0) {
         this.callBridge('/rpc', 'POST', { method: req.method, params: req.params })
           .then((data) => res(null, data))
           .catch(() => res(null, { error: 'Computer not reachable' }))

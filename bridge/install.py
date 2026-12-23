@@ -24,6 +24,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -358,6 +359,34 @@ C:\\Users\\<you>\\.wslconfig, then run "wsl --shutdown" and this setup again:
     networkingMode=mirrored"""
 
 
+def set_wifi():
+    """With Bluetooth, the bridge is closed to the network unless --wifi is given.
+    Returns True when the token changed, so the watch app must be installed again."""
+    path = os.path.join(DEST, "config.json")
+    with open(path) as f:
+        cfg = json.load(f)
+    before = cfg.get("wifi")
+    if "--wifi" in sys.argv:
+        cfg["wifi"] = "on"
+    elif "--no-wifi" in sys.argv or (before is None and MAC and ("--bluetooth" in sys.argv or os.path.exists(BT_PLIST))):
+        cfg["wifi"] = "off"
+    if cfg.get("wifi") == before:
+        return False
+    closed = cfg["wifi"] == "off"
+    if closed:
+        cfg["token"] = secrets.token_hex(16)    # the old one was sent unencrypted over Wi-Fi
+    tmp = path + ".tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, path)
+    return closed
+
+
+def wifi_off():
+    with open(os.path.join(DEST, "config.json")) as f:
+        return json.load(f).get("wifi") == "off"
+
+
 def bridge_info():
     """(address "ip:port", token) of the installed bridge."""
     with open(os.path.join(DEST, "config.json")) as f:
@@ -396,10 +425,13 @@ def install():
     # Create config.json (with a fresh secret token) before anything starts.
     subprocess.run([python_exe(), os.path.join(DEST, "server.py"), "--show-config"],
                    capture_output=True, cwd=DEST)
+    new_token = set_wifi()
     edit_settings(True)
     service(True)
     address, token = bridge_info()
     port = int(address.rsplit(":", 1)[1])
+    if new_token:
+        print("Wi-Fi is off and the token is new. Install the watch app again: tools/install_watch.py")
     if not bridge_answers(port):
         print("WARNING: the bridge did not start. Its log is %s" % os.path.join(DEST, "bridge.log"))
         return False
@@ -422,11 +454,16 @@ def main():
         if MAC:
             bluetooth_service(False)
         print("Removed the Bluetooth helper.")
+        if wifi_off():
+            print("Wi-Fi is off too, so the watch cannot connect. To use Wi-Fi, run install.py --wifi.")
         return
     ok = install()
     if MAC and ("--bluetooth" in sys.argv or os.path.exists(BT_PLIST)):
         if bluetooth_service(True):
             print("Bluetooth helper running. If macOS asks, allow Bluetooth.")
+    if wifi_off():
+        print("Bridge %s. Bluetooth only: it accepts no connections from the network." % ("running" if ok else "installed"))
+        return
     address, token = bridge_info()
     print("Bridge %s.\n  Address : %s\n  Token   : %s" % ("running" if ok else "installed", address, token))
     if in_wsl():

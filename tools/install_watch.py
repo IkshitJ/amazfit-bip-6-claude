@@ -57,13 +57,14 @@ def write_config():
             cfg = json.load(f)
     except (OSError, ValueError):
         fail("The bridge is not installed yet. Run the setup (or bridge/install.py) first.")
-    ip = lan_ip()
-    if not ip or ip.startswith("127."):
+    wifi = cfg.get("wifi") != "off"
+    ip = lan_ip() if wifi else ""
+    if wifi and (not ip or ip.startswith("127.")):
         fail("Could not find this computer's Wi-Fi address. Connect it to the same Wi-Fi as your phone and try again.")
-    host = "%s:%d" % (ip, cfg["port"])
+    host = "%s:%d" % (ip, cfg["port"]) if wifi else ""
     # The Wi-Fi address can change after a restart. The phone then looks for
     # the bridge by this computer's network name and on the local network.
-    name = local_name()
+    name = local_name() if wifi else ""
     backups = ["%s:%d" % (name, cfg["port"])] if name else []
     out = os.path.join(WATCH, "app-side", "config.js")
     with open(out, "w") as f:
@@ -71,7 +72,8 @@ def write_config():
         f.write("export const DEFAULT_HOST = %s\n" % json.dumps(host))
         f.write("export const DEFAULT_TOKEN = %s\n" % json.dumps(cfg["token"]))
         f.write("export const BACKUP_HOSTS = %s\n" % json.dumps(backups))
-    return host
+        f.write("export const WIFI = %s\n" % json.dumps(wifi))
+    return host or "Bluetooth only"
 
 
 def local_name():
