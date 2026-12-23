@@ -493,16 +493,22 @@ def read_answer(sid, start=0, of=None, rich=False):
     name = hashlib.sha256(text.encode()).hexdigest()[:8]
     if of and of != name:
         return {"error": "Claude has answered again: go back and reopen"}
+    part = text_part(text, start)
+    part["of"] = name
+    if part["next"] is None and len(text) > ANSWER_TEXT:
+        part["text"] += "…\n\n(The rest is on the computer.)"
+    return part
+
+
+def text_part(text, start):
+    """One part of a long text, and where the next one starts."""
     start = start if isinstance(start, int) and start > 0 else 0
     end = min(len(text), ANSWER_TEXT)
     stop = min(start + ANSWER_PART, end)
     if stop < end:                              # end the part at a line, else at a word
         cut = max(text.rfind("\n", start + ANSWER_PART // 2, stop), 0) or text.rfind(" ", start + 1, stop)
         stop = cut + 1 if cut > start else stop
-    part = {"text": text[start:stop], "of": name, "next": stop if stop < end else None}
-    if stop >= end and len(text) > end:
-        part["text"] += "…\n\n(The rest is on the computer.)"
-    return part
+    return {"text": text[start:stop], "next": stop if stop < end else None}
 
 
 # ---- answering permission prompts from the watch ----
@@ -527,7 +533,7 @@ def ask_watch(cfg, ev, timeout=ASK_SECONDS, alive=lambda: True):
     if ti.get("dangerouslyDisableSandbox"):
         what = "(outside the sandbox)\n" + what
     ask = {"sid": sid, "tool": str(ev.get("tool_name", "")), "text": what[:ASK_TEXT],
-           "cut": max(0, len(what) - ASK_TEXT), "answer": None}
+           "cut": max(0, len(what) - ASK_TEXT), "full": what, "sent": 0, "answer": None}
     if questions:
         ask.update(text=clip(questions[0]["question"], 60), cut=0, questions=questions)
     key = secrets.token_hex(4)
@@ -559,7 +565,7 @@ def open_ask(sid):
         for key, ask in ASKS.items():
             if ask["sid"] == sid and not ask["answer"]:
                 return {"id": key, "tool": ask["tool"], "text": ask["text"], "cut": ask["cut"],
-                        "question": "questions" in ask}
+                        "more": 0 < ask["cut"] <= ANSWER_TEXT - ASK_TEXT, "question": "questions" in ask}
     return None
 
 
@@ -579,6 +585,18 @@ def get_question(key):
         if not ask or ask["answer"] or "questions" not in ask:
             return {"error": "Already answered or expired"}
         return {"questions": ask["questions"]}
+
+
+def read_ask(key, start):
+    """One part of a command that is too long for the status update."""
+    with WAKE:
+        ask = ASKS.get(key)
+        if not ask or ask["answer"]:
+            return {"error": "Already answered or expired"}
+        part = text_part(ask["full"], start)
+        if (start or 0) == ask["sent"]:         # only an unbroken read counts as seen
+            ask["sent"] += len(part["text"])
+        return part
 
 
 def answer_question(key, answers):
@@ -613,7 +631,7 @@ def answer_ask(key, behavior):
         ask = ASKS.get(key)
         if not ask or ask["answer"] or "questions" in ask:
             return {"ok": False, "error": "Already answered or expired"}
-        if behavior == "allow" and ask["cut"]:
+        if behavior == "allow" and ask["cut"] and ask["sent"] < len(ask["full"]):
             return {"ok": False, "error": "Too long to approve here: check it on the computer"}
         ask["answer"] = behavior
         WAKE.notify_all()
@@ -635,6 +653,8 @@ def rpc(cfg, method, params):
         return new_chat(cfg, text) if params.get("fresh") else say(cfg, text, params.get("session"))
     if method == "read":
         return read_answer(str(params.get("session")), params.get("from"), params.get("of"), bool(params.get("rich")))
+    if method == "read_ask":
+        return read_ask(params.get("id"), params.get("from") or 0)
     if method == "question":
         return get_question(params.get("id"))
     if method == "answer" and "answers" in params:

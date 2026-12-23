@@ -1,6 +1,6 @@
 // A permission prompt: what Claude wants to do, in full, with the buttons
 // below it. The answer counts for this one request only.
-import { createWidget, widget, align, text_style } from '@zos/ui'
+import { createWidget, widget, prop, align, text_style } from '@zos/ui'
 import { back } from '@zos/router'
 import { showToast } from '@zos/interaction'
 import { BasePage } from '@zeppos/zml/base-page'
@@ -30,15 +30,51 @@ Page(
       stayOpen()
       pageOpened()
       const r = this.state.request || { text: 'Nothing to approve' }
-      const line = (b, text, color) => createWidget(widget.TEXT, {
+      this.state.gone = false
+      this.line({ ...C.heading, text_size: 20 }, 'Allow ' + (r.tool || '') + '?\n' + (this.state.project || ''), 0xffd23f)
+      this.state.y = C.top
+      if (r.id && r.more) {
+        this.foot = this.line({ x: C.x, y: C.top, w: C.w, h: 60, text_size: 20 }, 'Loading…', 0x9a9a9a)
+        return this.load(0)
+      }
+      this.add(r.text + (r.cut ? '…\n\n' + r.cut + ' more characters: approve it on the computer.' : ''))
+      if (r.id) this.buttons(!r.cut)
+    },
+
+    // A long command comes in parts. Approve shows only below all of it.
+    load(from) {
+      const stop = (why) => {
+        if (this.state.gone) return
+        this.foot.setProperty(prop.TEXT, '')
+        this.add(why + ': approve it on the computer.')
+        this.buttons(false)
+      }
+      ask(this, 'read_ask', { id: this.state.request.id, from }, 15000)
+        .then((p) => {
+          if (this.state.gone) return
+          if (!p || !p.text) return stop((p && p.error) || 'Could not load the rest')
+          this.add(p.text.replace(/\n$/, ''))
+          this.foot.setProperty(prop.MORE, { ...box({ x: C.x, y: this.state.y, w: C.w, h: 60, text_size: 20 }), text: p.next ? 'Loading…' : '' })
+          if (p.next) this.load(p.next)
+          else this.buttons(true)
+        })
+        .catch(() => stop('Connection lost'))
+    },
+
+    line(b, text, color) {
+      return createWidget(widget.TEXT, {
         ...box(b), text, color, align_h: align.CENTER_H, align_v: align.TOP, text_style: text_style.WRAP,
       })
-      line({ ...C.heading, text_size: 20 }, 'Allow ' + (r.tool || '') + '?\n' + (this.state.project || ''), 0xffd23f)
-      const text = r.text + (r.cut ? '…\n\n' + r.cut + ' more characters: approve it on the computer.' : '')
+    },
+
+    add(text) {
       const h = textHeight(text, 20, C.w)
-      line({ x: C.x, y: C.top, w: C.w, h, text_size: 20 }, text, 0xffffff)
-      if (!r.id) return
-      let y = C.top + h + 16
+      this.line({ x: C.x, y: this.state.y, w: C.w, h, text_size: 20 }, text, 0xffffff)
+      this.state.y += h
+    },
+
+    buttons(approve) {
+      let y = this.state.y + 16
       const button = (label, color, behavior) => {
         createWidget(widget.BUTTON, {
           ...box({ x: C.x, y, w: C.w, h: 60, radius: 30, text_size: 24 }), text: label,
@@ -46,9 +82,9 @@ Page(
         })
         y += 74
       }
-      if (!r.cut) button('Approve once', 0x1f6b3a, 'allow')
+      if (approve) button('Approve once', 0x1f6b3a, 'allow')
       button('Deny', 0x7a2323, 'deny')
-      line({ x: C.x, y, w: C.w, h: pick(110, 40), text_size: 16 }, '', 0)
+      this.line({ x: C.x, y, w: C.w, h: pick(110, 40), text_size: 16 }, '', 0)
     },
 
     onDestroy() { this.state.gone = true },
