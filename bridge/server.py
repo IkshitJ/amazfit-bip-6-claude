@@ -286,7 +286,7 @@ def apply_hook(ev):
         elif name == "Stop":
             setstate("done", clip(plain(ev.get("last_assistant_message")), 160))
             if ev.get("last_assistant_message"):
-                ANSWERS[sid] = plain(ev["last_assistant_message"])
+                ANSWERS[sid] = plain(ev["last_assistant_message"], rich=True)
         elif name == "StopFailure":
             setstate("needs", clip(ev.get("error") or ev.get("message") or "Claude hit an error", 140))
         save_state()
@@ -402,19 +402,51 @@ def sessions_payload(cfg):
 
 # ---- reading an answer in full ----
 
-def plain(text):
-    """Markdown without its marks, for a small screen."""
+HEADING, CODE = "\x02", "\x03"         # first character of such a line in rich text
+BOLD, TICK, LINK = "\x04", "\x05", "\x06"     # around such words in rich text
+
+
+def inline(line, rich):
+    """Bold, code and links inside a line: marked when `rich`, else plain."""
+    bold, tick, link = (BOLD, TICK, LINK) if rich else ("", "", "")
+
+    def show(m):
+        if m.group(1) is None and not rich:
+            return m.group(0)
+        return link + re.sub(r"^https?://", "", m.group(1) or m.group(0)) + link
+    parts = re.split(r"`([^`]+)`", line)
+    if sum(p.count("**") for p in parts[::2]) % 2:
+        bold = ""
+    for i, part in enumerate(parts):
+        if i % 2:
+            parts[i] = tick + part + tick
+            continue
+        part = re.sub(r"!?\[([^\]]*)\]\([^)]*\)|https?://[^\s)*]*[^\s).,:;!?*]", show, part)
+        parts[i] = part.replace("**", bold).replace("`", "")
+    return "".join(parts)
+
+
+def plain(text, rich=False):
+    """Markdown without its marks, for a small screen. `rich`: control characters
+    say what is a heading, bold, code or a link, so that the watch can draw it."""
     out = []
-    for line in str(text or "").splitlines():
+    code = False
+    for line in re.sub(r"[\x02-\x06]", "", str(text or "")).splitlines():
         line = line.rstrip()
-        if re.fullmatch(r"\s*(```.*|[|:\- ]*-{3,}[|:\- ]*)", line):       # code fences, rules, table lines
+        if line.lstrip().startswith("```"):
+            code = not code
+            continue
+        if code:
+            out.append((CODE if rich else "") + line)
+            continue
+        heading = re.match(r"\s*#{1,6}\s", line)
+        if re.fullmatch(r"\s*([|:\- ]*-{3,}[|:\- ]*)", line):       # code fences, rules, table lines
             continue
         line = re.sub(r"^\s*(#{1,6}|>)\s+", "", line)
         line = re.sub(r"^(\s*)[-*]\s+", r"\1• ", line)
         if line.lstrip().startswith("|"):
             line = " · ".join(c.strip() for c in line.strip().strip("|").split("|") if c.strip())
-        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
-        out.append(line.replace("**", "").replace("`", ""))
+        out.append((HEADING if rich and heading else "") + inline(line, rich))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
@@ -436,11 +468,11 @@ def answer_from_transcript(sid):
         except (ValueError, KeyError, TypeError, AttributeError):
             continue                            # the first line may be cut
         if text.strip():
-            return plain(text)
+            return plain(text, rich=True)
     return ""
 
 
-def read_answer(sid, start=0, of=None):
+def read_answer(sid, start=0, of=None, rich=False):
     """One part of the last answer of a chat. `of` names the answer a reader
     began with, so that parts of two answers are never mixed."""
     with LOCK:
@@ -456,6 +488,8 @@ def read_answer(sid, start=0, of=None):
             text = ANSWERS.setdefault(sid, text) if text else ""
     if not text:
         return {"error": "No answer in this chat yet"}
+    if not rich:
+        text = re.sub(r"[\x02-\x06]", "", text)
     name = hashlib.sha256(text.encode()).hexdigest()[:8]
     if of and of != name:
         return {"error": "Claude has answered again: go back and reopen"}
@@ -600,7 +634,7 @@ def rpc(cfg, method, params):
         text = str(params.get("text", ""))[:2000]
         return new_chat(cfg, text) if params.get("fresh") else say(cfg, text, params.get("session"))
     if method == "read":
-        return read_answer(str(params.get("session")), params.get("from"), params.get("of"))
+        return read_answer(str(params.get("session")), params.get("from"), params.get("of"), bool(params.get("rich")))
     if method == "question":
         return get_question(params.get("id"))
     if method == "answer" and "answers" in params:
