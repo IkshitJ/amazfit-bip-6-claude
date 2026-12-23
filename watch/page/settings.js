@@ -9,6 +9,7 @@ import { BasePage } from '@zeppos/zml/base-page'
 import { stayOpen } from '../utils/stay'
 import { box, pick } from '../utils/layout'
 import * as prefs from '../utils/prefs'
+import { ask, applyLink, pageOpened } from '../utils/ask'
 
 const ROW_H = 92           // label + button + gap, in design pixels
 const C = pick(
@@ -25,6 +26,7 @@ Page(
 
     build() {
       stayOpen()
+      pageOpened()
       createWidget(widget.TEXT, {
         ...box({ ...C.heading, text_size: 28 }), text: 'Settings', color: 0xffffff,
         align_h: align.CENTER_H, align_v: align.CENTER_V,
@@ -75,6 +77,7 @@ Page(
       const r = this.row(setting.label, prefs.label(setting, value), () => {
         value = prefs.next(setting, value)
         prefs.set(setting.key, value)
+        if (setting.key === 'link') applyLink()
         this.setText(r, prefs.label(setting, value))
       })
     },
@@ -100,7 +103,7 @@ Page(
     // ---- settings kept by the bridge -------------------------------------
 
     loadRemote() {
-      this.request({ method: 'settings_get' }, { timeout: 9000 })
+      ask(this, 'settings_get', {}, 9000)
         .then((data) => {
           if (!data || data.error || data.state === 'offline') throw new Error((data && data.error) || 'offline')
           this.state.remote = data
@@ -121,7 +124,7 @@ Page(
       }
       const value = prefs.next(setting, current[setting.key])
       this.setText(r, prefs.label(setting, value) + '…')
-      this.request({ method: 'settings_set', params: { [setting.key]: value } }, { timeout: 9000 })
+      ask(this, 'settings_set', { [setting.key]: value }, 9000)
         .then((data) => {
           if (!data || data.error) throw new Error('failed')
           this.state.remote = data

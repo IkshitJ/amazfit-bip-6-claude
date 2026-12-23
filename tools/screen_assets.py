@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SQUARE = os.path.join(ROOT, "watch", "assets", "common.s")
 ROUND = os.path.join(ROOT, "watch", "assets", "common.r")
-CRAB_ROUND = (240, 200)      # the crab is smaller on round screens: less room at the top
+CRAB_ROUND = (108, 90)       # small on round screens: Claude's answer gets the room
 
 
 def gear(size, bg, fg, ss=8):
@@ -47,9 +47,9 @@ def main():
     # Some round watches show app icons at 248 px.
     Image.open(os.path.join(SQUARE, "icon.png")).convert("RGBA").resize((248, 248), Image.LANCZOS) \
         .save(os.path.join(ROUND, "icon.png"))
-    for folder in (SQUARE, ROUND):
-        gear(44, (34, 34, 34, 255), (190, 190, 190, 255)).save(os.path.join(folder, "gear.png"))
-        gear(44, (85, 85, 85, 255), (255, 255, 255, 255)).save(os.path.join(folder, "gear_p.png"))
+    for folder, size in ((SQUARE, 44), (ROUND, 60)):
+        gear(size, (34, 34, 34, 255), (190, 190, 190, 255)).save(os.path.join(folder, "gear.png"))
+        gear(size, (85, 85, 85, 255), (255, 255, 255, 255)).save(os.path.join(folder, "gear_p.png"))
     print("round assets and gear buttons written")
 
 

@@ -23,6 +23,9 @@ import webbrowser
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bridge"))
+from install import lan_ip  # noqa: E402
+
 WATCH = os.path.join(ROOT, "watch")
 QR_PATH = os.path.join(ROOT, "install-qr.png")
 BRIDGE_CONFIG = os.path.expanduser(os.path.join("~", ".claude", "watch-bridge", "config.json"))
@@ -48,30 +51,20 @@ def fail(text):
     sys.exit(1)
 
 
-def lan_ip():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("192.0.2.1", 9))      # picks the network card that reaches the internet; sends nothing
-        return sock.getsockname()[0]
-    except OSError:
-        return ""
-    finally:
-        sock.close()
-
-
 def write_config():
     try:
         with open(BRIDGE_CONFIG) as f:
             cfg = json.load(f)
     except (OSError, ValueError):
         fail("The bridge is not installed yet. Run the setup (or bridge/install.py) first.")
-    ip = lan_ip()
-    if not ip or ip.startswith("127."):
+    wifi = cfg.get("wifi") != "off"
+    ip = lan_ip() if wifi else ""
+    if wifi and (not ip or ip.startswith("127.")):
         fail("Could not find this computer's Wi-Fi address. Connect it to the same Wi-Fi as your phone and try again.")
-    host = "%s:%d" % (ip, cfg["port"])
+    host = "%s:%d" % (ip, cfg["port"]) if wifi else ""
     # The Wi-Fi address can change after a restart. The phone then looks for
     # the bridge by this computer's network name and on the local network.
-    name = local_name()
+    name = local_name() if wifi else ""
     backups = ["%s:%d" % (name, cfg["port"])] if name else []
     out = os.path.join(WATCH, "app-side", "config.js")
     with open(out, "w") as f:
@@ -79,7 +72,8 @@ def write_config():
         f.write("export const DEFAULT_HOST = %s\n" % json.dumps(host))
         f.write("export const DEFAULT_TOKEN = %s\n" % json.dumps(cfg["token"]))
         f.write("export const BACKUP_HOSTS = %s\n" % json.dumps(backups))
-    return host
+        f.write("export const WIFI = %s\n" % json.dumps(wifi))
+    return host or "Bluetooth only"
 
 
 def local_name():

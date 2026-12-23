@@ -5,6 +5,10 @@ import { LocalStorage } from '@zos/storage'
 
 export const LOCAL = [
   {
+    key: 'link', label: 'Reach the computer by',
+    options: [['auto', 'Bluetooth, then phone'], ['phone', 'Phone only']],
+  },
+  {
     key: 'buzz', label: 'Vibrate when',
     options: [['all', 'Done or needs you'], ['needs', 'Needs you only'], ['off', 'Never']],
   },
@@ -31,6 +35,10 @@ export const LOCAL = [
 ]
 
 export const REMOTE = [
+  {
+    key: 'watch_approve', label: 'Approve from the watch',
+    options: [['off', 'Off'], ['on', 'On']],
+  },
   {
     key: 'new_chat_where', label: 'New chats open in',
     options: [['ide', 'Editor tab'], ['background', 'Background']],

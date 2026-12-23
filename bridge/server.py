@@ -8,15 +8,18 @@ between Claude Code and the watch:
   status line script --POST /statusline-> | bridge | <--POST /say----- phone (watch relay)
 
 /hook and /statusline only accept connections from this computer (loopback).
-/status, /say, /audio and /settings are for the phone on the same Wi-Fi and
-need the secret token. Standard library only, Python 3.8+ (speech-to-text
+/status, /say, /audio, /settings and /rpc are for the watch (through the phone on
+the same Wi-Fi, or the Mac's Bluetooth helper) and need the secret token. Standard library only, Python 3.8+ (speech-to-text
 also needs the faster-whisper package).
 """
 import getpass
+import glob
+import hashlib
 import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -38,6 +41,8 @@ DEFAULT_CONFIG = {
     # A session that claims to be working but has been silent this long is
     # treated as idle (an interrupted turn fires no Stop hook).
     "stale_seconds": 900,
+    # "on": permission prompts can be answered with Approve / Deny on the watch.
+    "watch_approve": "off",
     # Speech-to-text for watch recordings (runs on this computer).
     "whisper_model": "small",
     "voice_language": "en",
@@ -58,9 +63,16 @@ DEFAULT_CONFIG = {
 
 # What the watch's Settings screen may change here, and the values it may pick.
 WATCH_SETTINGS = {
+    "watch_approve": ("off", "on"),
     "new_chat_where": ("ide", "background"),
     "voice_language": ("en", "auto", "es", "fr", "de", "it", "pt", "hi", "ja", "zh", "ko", "ru", "nl"),
 }
+
+ASK_SECONDS = 600       # how long a permission prompt can be answered from the watch
+ASK_TEXT = 300          # characters of the command shown there
+MAX_LISTED = 8
+ANSWER_TEXT = 12000     # characters of an answer that can be read on the watch
+ANSWER_PART = 700       # sent at a time: Bluetooth is slow
 
 LOCK = threading.Lock()
 NEW_CHAT = threading.Lock()    # one new chat is opened at a time
@@ -69,6 +81,8 @@ INBOX = {}        # session_id -> watch messages not yet handed to Claude
 WAITERS = {}      # session_id -> number of wait.sh hooks currently parked
 GENERATION = {}   # session_id -> id of the newest waiter (older ones stand down)
 PENDING = {}      # first message waiting for the IDE tab opened for it (guarded by WAKE)
+ANSWERS = {}      # session_id -> Claude's last answer, in full (memory only)
+ASKS = {}         # ask id -> permission prompt waiting for the watch (guarded by WAKE)
 SESSIONS = {}  # session_id -> dict
 USAGE = {}     # latest rate-limit info from the status line
 
@@ -193,16 +207,30 @@ def tool_label(name, tool_input):
     return clip("Using " + name, 60)
 
 
+MODEL_NAME = re.compile(r"(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?!\d)")
+
+
+def model_name(model):
+    """'claude-opus-4-8[1m]' -> 'Opus 4.8'"""
+    m = MODEL_NAME.search(str(model or ""))
+    if not m:
+        return clip(model, 20)
+    return m.group(1).capitalize() + " " + m.group(2) + ("." + m.group(3) if m.group(3) else "")
+
+
 def apply_hook(ev):
     """Fold one Claude Code hook event into the per-session state."""
     sid = ev.get("session_id")
     name = ev.get("hook_event_name")
     if not sid or not name:
         return
+    if name not in ("PermissionRequest", "Notification", "SessionStart") and not ev.get("agent_id"):
+        drop_asks(sid)
     now = time.time()
     with LOCK:
         if name == "SessionEnd":
             SESSIONS.pop(sid, None)
+            ANSWERS.pop(sid, None)
             save_state()
             with WAKE:                          # release this session's waiter
                 GENERATION[sid] = GENERATION.get(sid, 0) + 1
@@ -220,6 +248,11 @@ def apply_hook(ev):
         s = SESSIONS.setdefault(sid, {"state": "idle", "detail": "", "since": now})
         s["cwd"] = ev.get("cwd") or s.get("cwd", "")
         s["updated"] = now
+        if not ev.get("agent_id"):              # a subagent may run on another model
+            if ev.get("model") or ev.get("to_model"):
+                s["model"] = model_name(ev.get("to_model") or ev["model"])
+            if isinstance(ev.get("effort"), dict) and ev["effort"].get("level"):
+                s["effort"] = str(ev["effort"]["level"])
         prev = s["state"]
 
         def setstate(state, detail):
@@ -251,7 +284,9 @@ def apply_hook(ev):
                 if prev != "needs":  # keep the more specific text if we already have it
                     setstate("needs", clip(ev.get("message") or "Claude needs you", 140))
         elif name == "Stop":
-            setstate("done", clip(ev.get("last_assistant_message"), 160))
+            setstate("done", clip(plain(ev.get("last_assistant_message")), 160))
+            if ev.get("last_assistant_message"):
+                ANSWERS[sid] = plain(ev["last_assistant_message"], rich=True)
         elif name == "StopFailure":
             setstate("needs", clip(ev.get("error") or ev.get("message") or "Claude hit an error", 140))
         save_state()
@@ -305,8 +340,11 @@ def ago(seconds):
     return "%dh ago" % round(seconds / 3600)
 
 
-def active_session(cfg):
-    """The session the watch talks about: the most recently active one."""
+def active_session(cfg, wanted=None):
+    """The session the watch talks about: the one picked on the watch, else the
+    most recently active one."""
+    if wanted in SESSIONS:
+        return wanted, SESSIONS[wanted]
     if not SESSIONS:
         return None, None
     sid = max(SESSIONS, key=lambda k: SESSIONS[k].get("updated", 0))
@@ -331,16 +369,317 @@ def until(ts, now):
     return "%dm" % m
 
 
-def status_payload(cfg):
+def folder_name(s):
+    return os.path.basename(s.get("cwd", "").rstrip("/"))
+
+
+def current_state(cfg, s, now):
+    if s["state"] == "working" and now - s.get("updated", now) > cfg["stale_seconds"]:
+        return "idle", "No activity for a while"
+    return s["state"], s.get("detail", "")
+
+
+def recent(s, now):
+    """Left out of the list once silent for a day: probably closed without telling us."""
+    return now - s.get("updated", 0) < 86400
+
+
+def sessions_payload(cfg):
+    """Every open session, the ones that need you first, for the watch's list."""
     now = time.time()
     with LOCK:
-        sid, s = active_session(cfg)
+        rows = []
+        for sid, s in SESSIONS.items():
+            if not recent(s, now):
+                continue
+            state, _ = current_state(cfg, s, now)
+            rows.append({"id": sid, "project": clip(folder_name(s), 24), "state": state,
+                         "prompt": clip(s.get("prompt"), 40), "model": s.get("model", ""),
+                         "effort": s.get("effort", ""), "updated": s.get("updated", 0)})
+    rows.sort(key=lambda r: (r["state"] != "needs", -r.pop("updated")))
+    return {"sessions": rows[:MAX_LISTED]}
+
+
+# ---- reading an answer in full ----
+
+HEADING, CODE = "\x02", "\x03"         # first character of such a line in rich text
+BOLD, TICK, LINK = "\x04", "\x05", "\x06"     # around such words in rich text
+
+
+def inline(line, rich):
+    """Bold, code and links inside a line: marked when `rich`, else plain."""
+    bold, tick, link = (BOLD, TICK, LINK) if rich else ("", "", "")
+
+    def show(m):
+        if m.group(1) is None and not rich:
+            return m.group(0)
+        return link + re.sub(r"^https?://", "", m.group(1) or m.group(0)) + link
+    parts = re.split(r"`([^`]+)`", line)
+    if sum(p.count("**") for p in parts[::2]) % 2:
+        bold = ""
+    for i, part in enumerate(parts):
+        if i % 2:
+            parts[i] = tick + part + tick
+            continue
+        part = re.sub(r"!?\[([^\]]*)\]\([^)]*\)|https?://[^\s)*]*[^\s).,:;!?*]", show, part)
+        parts[i] = part.replace("**", bold).replace("`", "")
+    return "".join(parts)
+
+
+def plain(text, rich=False):
+    """Markdown without its marks, for a small screen. `rich`: control characters
+    say what is a heading, bold, code or a link, so that the watch can draw it."""
+    out = []
+    code = False
+    for line in re.sub(r"[\x02-\x06]", "", str(text or "")).splitlines():
+        line = line.rstrip()
+        if line.lstrip().startswith("```"):
+            code = not code
+            continue
+        if code:
+            out.append((CODE if rich else "") + line)
+            continue
+        heading = re.match(r"\s*#{1,6}\s", line)
+        if re.fullmatch(r"\s*([|:\- ]*-{3,}[|:\- ]*)", line):       # code fences, rules, table lines
+            continue
+        line = re.sub(r"^\s*(#{1,6}|>)\s+", "", line)
+        line = re.sub(r"^(\s*)[-*]\s+", r"\1• ", line)
+        if line.lstrip().startswith("|"):
+            line = " · ".join(c.strip() for c in line.strip().strip("|").split("|") if c.strip())
+        out.append((HEADING if rich and heading else "") + inline(line, rich))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def answer_from_transcript(sid):
+    """The last answer in Claude Code's own record of the chat: used when the
+    bridge was started after that answer."""
+    files = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % glob.escape(sid)))
+    if not files:
+        return ""
+    with open(files[0], "rb") as f:
+        f.seek(max(0, os.path.getsize(files[0]) - 4000000))
+        lines = f.read().splitlines()
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+            if d.get("type") != "assistant" or d.get("isSidechain"):
+                continue
+            text = "\n".join(b["text"] for b in d["message"]["content"] if b.get("type") == "text")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue                            # the first line may be cut
+        if text.strip():
+            return plain(text, rich=True)
+    return ""
+
+
+def read_answer(sid, start=0, of=None, rich=False):
+    """One part of the last answer of a chat. `of` names the answer a reader
+    began with, so that parts of two answers are never mixed."""
+    with LOCK:
+        if sid not in SESSIONS:
+            return {"error": "That chat was closed"}
+        text = ANSWERS.get(sid)
+    if text is None:
+        try:
+            text = answer_from_transcript(sid)
+        except OSError:
+            text = ""
+        with LOCK:
+            text = ANSWERS.setdefault(sid, text) if text else ""
+    if not text:
+        return {"error": "No answer in this chat yet"}
+    if not rich:
+        text = re.sub(r"[\x02-\x06]", "", text)
+    name = hashlib.sha256(text.encode()).hexdigest()[:8]
+    if of and of != name:
+        return {"error": "Claude has answered again: go back and reopen"}
+    part = text_part(text, start)
+    part["of"] = name
+    if part["next"] is None and len(text) > ANSWER_TEXT:
+        part["text"] += "…\n\n(The rest is on the computer.)"
+    return part
+
+
+def text_part(text, start):
+    """One part of a long text, and where the next one starts."""
+    start = start if isinstance(start, int) and start > 0 else 0
+    end = min(len(text), ANSWER_TEXT)
+    stop = min(start + ANSWER_PART, end)
+    if stop < end:                              # end the part at a line, else at a word
+        cut = max(text.rfind("\n", start + ANSWER_PART // 2, stop), 0) or text.rfind(" ", start + 1, stop)
+        stop = cut + 1 if cut > start else stop
+    return {"text": text[start:stop], "next": stop if stop < end else None}
+
+
+# ---- answering permission prompts from the watch ----
+
+def ask_watch(cfg, ev, timeout=ASK_SECONDS, alive=lambda: True):
+    """Long-poll used by approve.py: wait for Approve or Deny on the watch.
+    Returns {"behavior": ...}, or {} when nobody answered there."""
+    sid = ev.get("session_id")
+    ti = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    questions = watch_questions(ti) if ev.get("tool_name") == "AskUserQuestion" else None
+    # A question can always be answered from the watch; permissions only if that is turned on.
+    # A plan needs more than yes or no.
+    if not sid or ev.get("tool_name") == "ExitPlanMode" or questions == [] or (
+            questions is None and cfg.get("watch_approve") != "on"):
+        return {}
+    # Known tools show the part that matters; any other shows everything it was given.
+    key_part = {"Bash": "command", "Edit": "file_path", "Write": "file_path", "Read": "file_path",
+                "NotebookEdit": "notebook_path", "WebFetch": "url"}.get(ev.get("tool_name"))
+    what = str(ti.get(key_part) or json.dumps(ti, ensure_ascii=False)).strip()
+    if ev.get("tool_name") in ("Edit", "Write", "NotebookEdit"):
+        what += "\n(changes not shown)"
+    if ti.get("dangerouslyDisableSandbox"):
+        what = "(outside the sandbox)\n" + what
+    ask = {"sid": sid, "tool": str(ev.get("tool_name", "")), "text": what[:ASK_TEXT],
+           "cut": max(0, len(what) - ASK_TEXT), "full": what, "sent": 0, "answer": None}
+    if questions:
+        ask.update(text=clip(questions[0]["question"], 60), cut=0, questions=questions)
+    key = secrets.token_hex(4)
+    deadline = time.time() + timeout
+    with WAKE:
+        ASKS[key] = ask
+        try:
+            # `alive`: Claude Code drops the hook once the prompt is answered on the computer.
+            while not ask["answer"] and time.time() < deadline and alive():
+                WAKE.wait(min(2, max(0, deadline - time.time())))
+            if isinstance(ask["answer"], dict):
+                return {"behavior": "allow", "answers": ask["answer"]}
+            return {"behavior": ask["answer"]} if ask["answer"] in ("allow", "deny") else {}
+        finally:
+            ASKS.pop(key, None)
+
+
+def drop_asks(sid):
+    """The prompt was answered on the computer, or the turn moved on."""
+    with WAKE:
+        for ask in ASKS.values():
+            if ask["sid"] == sid and not ask["answer"]:
+                ask["answer"] = "gone"
+        WAKE.notify_all()
+
+
+def open_ask(sid):
+    with WAKE:
+        for key, ask in ASKS.items():
+            if ask["sid"] == sid and not ask["answer"]:
+                return {"id": key, "tool": ask["tool"], "text": ask["text"], "cut": ask["cut"],
+                        "more": 0 < ask["cut"] <= ANSWER_TEXT - ASK_TEXT, "question": "questions" in ask}
+    return None
+
+
+def watch_questions(tool_input):
+    """The questions of an AskUserQuestion call; [] if there is anything unusual."""
+    try:
+        return [{"question": str(q["question"]), "header": str(q.get("header") or ""), "multi": bool(q.get("multiSelect")),
+                 "options": [{"label": str(o["label"]), "description": str(o.get("description") or "")} for o in q["options"]]}
+                for q in tool_input["questions"]]
+    except (KeyError, TypeError, AttributeError):
+        return []
+
+
+def get_question(key):
+    with WAKE:
+        ask = ASKS.get(key)
+        if not ask or ask["answer"] or "questions" not in ask:
+            return {"error": "Already answered or expired"}
+        return {"questions": ask["questions"]}
+
+
+def read_ask(key, start):
+    """One part of a command that is too long for the status update."""
+    with WAKE:
+        ask = ASKS.get(key)
+        if not ask or ask["answer"]:
+            return {"error": "Already answered or expired"}
+        part = text_part(ask["full"], start)
+        if (start or 0) == ask["sent"]:         # only an unbroken read counts as seen
+            ask["sent"] += len(part["text"])
+        return part
+
+
+def answer_question(key, answers):
+    """`answers`: for each question, the numbers of the chosen options, or a text."""
+    with WAKE:
+        ask = ASKS.get(key)
+        if not ask or ask["answer"] or "questions" not in ask:
+            return {"ok": False, "error": "Already answered or expired"}
+        chosen = {}
+        try:
+            if len(answers) != len(ask["questions"]):
+                raise ValueError
+            for q, a in zip(ask["questions"], answers):
+                if isinstance(a, str) and a.strip():
+                    chosen[q["question"]] = a.strip()[:1000]
+                elif isinstance(a, list) and a and (q["multi"] or len(a) == 1) and min(a) >= 0:
+                    chosen[q["question"]] = ", ".join(q["options"][i]["label"] for i in a)
+                else:
+                    raise ValueError
+        except (ValueError, TypeError, IndexError):
+            return {"ok": False, "error": "Unknown answer"}
+        ask["answer"] = chosen
+        WAKE.notify_all()
+    return {"ok": True}
+
+
+def answer_ask(key, behavior):
+    """Approve or deny one request, once."""
+    if behavior not in ("allow", "deny"):
+        return {"ok": False, "error": "Unknown answer"}
+    with WAKE:
+        ask = ASKS.get(key)
+        if not ask or ask["answer"] or "questions" in ask:
+            return {"ok": False, "error": "Already answered or expired"}
+        if behavior == "allow" and ask["cut"] and ask["sent"] < len(ask["full"]):
+            return {"ok": False, "error": "Too long to approve here: check it on the computer"}
+        ask["answer"] = behavior
+        WAKE.notify_all()
+    return {"ok": True}
+
+
+def rpc(cfg, method, params):
+    """One entry point for the Bluetooth helper: the same requests the phone relays."""
+    params = params if isinstance(params, dict) else {}
+    if method == "status":
+        data = status_payload(cfg, params.get("session"))
+        if not params.get("usage"):
+            data.pop("usage", None)             # Bluetooth is slow: only when asked for
+        return data
+    if method == "sessions":
+        return sessions_payload(cfg)
+    if method == "say":
+        text = str(params.get("text", ""))[:2000]
+        return new_chat(cfg, text) if params.get("fresh") else say(cfg, text, params.get("session"))
+    if method == "read":
+        return read_answer(str(params.get("session")), params.get("from"), params.get("of"), bool(params.get("rich")))
+    if method == "read_ask":
+        return read_ask(params.get("id"), params.get("from") or 0)
+    if method == "question":
+        return get_question(params.get("id"))
+    if method == "answer" and "answers" in params:
+        return answer_question(params.get("id"), params["answers"])
+    if method == "answer":
+        return answer_ask(params.get("id"), params.get("behavior"))
+    if method == "settings_get":
+        return watch_settings(cfg)
+    if method == "settings_set":
+        return watch_settings(cfg, params)
+    return {"ok": False, "error": "unknown request"}
+
+
+def status_payload(cfg, wanted=None):
+    now = time.time()
+    with LOCK:
+        sid, s = active_session(cfg, wanted)
         usage = {}
         cached, fetched = cached_usage()
         live = {k: USAGE[k] for k in ("five_hour", "seven_day") if k in USAGE}
         # Use whichever source is newer: the status line or Claude Code's cache.
         windows, when = (live, USAGE.get("updated", 0)) if live and USAGE.get("updated", 0) >= fetched else (cached, fetched)
         for key, w in windows.items():
+            if now - when > 5 * 3600 and w.get("resets_at") and float(w["resets_at"]) < now:
+                continue                        # too old to say anything about the current window
             if w.get("resets_at") and float(w["resets_at"]) < now:
                 # The window has rolled over since these numbers were read.
                 usage[key] = {"pct": 0, "resets_in": ""}
@@ -349,25 +688,29 @@ def status_payload(cfg):
         if "context_pct" in USAGE:
             usage["context_pct"] = USAGE["context_pct"]
         usage["model"] = USAGE.get("model", "")
-        usage["as_of"] = ago(now - when) if windows else ""
+        usage["as_of"] = ago(now - when) if "five_hour" in usage or "seven_day" in usage else ""
         if not s:
             return {"state": "idle", "detail": "No Claude session yet", "project": "", "elapsed": 0, "usage": usage}
-        state = s["state"]
-        detail = s.get("detail", "")
-        if state == "working" and now - s.get("updated", now) > cfg["stale_seconds"]:
-            state, detail = "idle", "No activity for a while"
+        state, detail = current_state(cfg, s, now)
+        others = [o for k, o in SESSIONS.items() if k != sid and recent(o, now)]
         return {
             "state": state,
             "detail": detail,
-            "project": os.path.basename(s.get("cwd", "").rstrip("/")),
+            "session": sid,
+            "count": len(others) + 1,
+            "others_need": sum(o["state"] == "needs" for o in others),
+            "ask": open_ask(sid) if state == "needs" else None,
+            "model": s.get("model", ""),
+            "effort": s.get("effort", ""),
+            "project": folder_name(s),
             "prompt": s.get("prompt", ""),
             "elapsed": int(now - s.get("since", now)),
             "usage": usage,
         }
 
 
-def say(cfg, text):
-    """Queue `text` for the active Claude session.
+def say(cfg, text, wanted=None):
+    """Queue `text` for a Claude session: `wanted`, or the active one if not given.
 
     Each session keeps a background hook (wait.py) parked on /wait; handing it
     the text makes Claude Code wake that session with it. Nothing is typed or
@@ -377,7 +720,10 @@ def say(cfg, text):
     if not text:
         return {"ok": False, "error": "Empty message"}
     with LOCK:                      # SESSIONS is guarded by LOCK (taken before WAKE, as in apply_hook)
-        sid, s = active_session(cfg)
+        if wanted and wanted not in SESSIONS:
+            # Never let words meant for one chat land in another.
+            return {"ok": False, "error": "That chat was closed"}
+        sid, s = active_session(cfg, wanted)
         working = bool(s) and s.get("state") == "working"
     if not sid:
         return {"ok": False, "error": "No Claude chat is open on the computer"}
@@ -508,7 +854,7 @@ def wait_for_message(sid, timeout=1200):
             WAITERS[sid] -= 1
 
 
-def hear(cfg, b64, fresh=False):
+def hear(cfg, b64, fresh=False, wanted=None):
     """Transcribe a watch recording and send the words to Claude: to the
     current session, or as the first message of a new one when `fresh`."""
     try:
@@ -529,7 +875,7 @@ def hear(cfg, b64, fresh=False):
     print("heard %.1fs: %s" % (seconds, text), flush=True)
     if not text:
         return {"ok": False, "error": "Didn't catch that"}
-    result = (new_chat if fresh else say)(cfg, text)
+    result = new_chat(cfg, text) if fresh else say(cfg, text, wanted)
     result["text"] = clip(text, 120)
     return result
 
@@ -564,6 +910,12 @@ class Handler(BaseHTTPRequestHandler):
     def _is_local(self):
         return self.client_address[0] in ("127.0.0.1", "::1")
 
+    def _connected(self):
+        try:
+            return not select.select([self.connection], [], [], 0)[0] or bool(self.connection.recv(1, socket.MSG_PEEK))
+        except OSError:
+            return False
+
     def _authed(self, query):
         given = self.headers.get("X-Token") or (query.get("t") or [""])[0]
         return secrets.compare_digest(given, self.cfg["token"])
@@ -574,7 +926,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/status":
             if not self._authed(q):
                 return self._send(401, {"error": "bad token"})
-            return self._send(200, status_payload(self.cfg))
+            return self._send(200, status_payload(self.cfg, (q.get("session") or [None])[0]))
         if u.path == "/settings":
             if not self._authed(q):
                 return self._send(401, {"error": "bad token"})
@@ -596,15 +948,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, {"error": "local only"})
             (apply_hook if u.path == "/hook" else apply_statusline)(data)
             return self._send(200, {})
+        if u.path == "/ask":
+            if not self._is_local():
+                return self._send(403, {"error": "local only"})
+            return self._send(200, ask_watch(self.cfg, data, alive=self._connected))
+        if u.path == "/rpc":
+            if not self._authed(q):
+                return self._send(401, {"error": "bad token"})
+            return self._send(200, rpc(self.cfg, data.get("method"), data.get("params")))
         if u.path == "/say":
             if not self._authed(q):
                 return self._send(401, {"error": "bad token"})
-            send = new_chat if data.get("new") else say
-            return self._send(200, send(self.cfg, str(data.get("text", ""))[:2000]))
+            text = str(data.get("text", ""))[:2000]
+            return self._send(200, new_chat(self.cfg, text) if data.get("new") else say(self.cfg, text, data.get("session")))
         if u.path == "/audio":
             if not self._authed(q):
                 return self._send(401, {"error": "bad token"})
-            return self._send(200, hear(self.cfg, str(data.get("b64", "")), bool(data.get("new"))))
+            return self._send(200, hear(self.cfg, str(data.get("b64", "")), bool(data.get("new")), data.get("session")))
         if u.path == "/settings":
             if not self._authed(q):
                 return self._send(401, {"error": "bad token"})
@@ -645,7 +1005,8 @@ def main():
             print("speech model not available: %r" % (e,), flush=True)
     threading.Thread(target=warm, daemon=True).start()
     try:
-        httpd = Server(("0.0.0.0", cfg["port"]), Handler)
+        # Without Wi-Fi only this computer can connect: the hooks and the Bluetooth helper.
+        httpd = Server(("127.0.0.1" if cfg.get("wifi") == "off" else "0.0.0.0", cfg["port"]), Handler)
     except OSError as e:
         print("Port %d is busy (is the bridge already running?): %s" % (cfg["port"], e), flush=True)
         time.sleep(30)          # don't let a service manager restart us in a tight loop
@@ -653,7 +1014,7 @@ def main():
     with open(os.path.join(HOME, "bridge.pid"), "w") as f:   # lets the installer stop us
         f.write(str(os.getpid()))
     httpd.daemon_threads = True
-    print("Claude Watch bridge on port %d" % cfg["port"], flush=True)
+    print("Claude Watch bridge on port %d, Wi-Fi %s" % (cfg["port"], cfg.get("wifi", "on")), flush=True)
     httpd.serve_forever()
 
 
