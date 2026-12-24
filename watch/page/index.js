@@ -126,7 +126,11 @@ Page(
       // The picture and the text under it open Claude's answer in full, or what it is asking.
       const read = () => {
         if (this.state.ask) this.onLeft()
-        else if (this.state.mode === 'idle' && this.state.session && this.state.last !== 'offline') {
+        else if (this.state.last === 'needs') {
+          // Its prompt is not here: an older answer would only confuse.
+          showToast({ content: 'Not ready: try again, or check the computer' })
+          this.refresh()
+        } else if (this.state.mode === 'idle' && this.state.session && this.state.last !== 'offline') {
           push({ url: 'page/answer', params: JSON.stringify({ session: this.state.session, project: this.state.shown }) })
         }
       }

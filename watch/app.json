@@ -5,8 +5,8 @@
     "appName": "Claude Remote",
     "appType": "app",
     "version": {
-      "code": 4,
-      "name": "1.3.0"
+      "code": 5,
+      "name": "1.4.0"
     },
     "icon": "icon.png",
     "vender": "community",

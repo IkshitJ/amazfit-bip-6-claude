@@ -34,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOME = os.path.expanduser("~/.claude/watch-bridge")
 CONFIG_PATH = os.path.join(HOME, "config.json")
 STATE_PATH = os.path.join(HOME, "state.json")
+NAMES_PATH = os.path.join(HOME, "slack-names.json")
 
 DEFAULT_CONFIG = {
     "port": 8765,
@@ -84,6 +85,7 @@ PENDING = {}      # first message waiting for the IDE tab opened for it (guarded
 ANSWERS = {}      # session_id -> Claude's last answer, in full (memory only)
 ASKS = {}         # ask id -> permission prompt waiting for the watch (guarded by WAKE)
 SESSIONS = {}  # session_id -> dict
+NAMES = {}     # Slack id -> name, learned from the results of Slack tools
 USAGE = {}     # latest rate-limit info from the status line
 
 
@@ -170,6 +172,11 @@ def load_state():
         USAGE.update(data.get("usage", {}))
     except (OSError, ValueError):
         pass
+    try:
+        with open(NAMES_PATH) as f:
+            NAMES.update(json.load(f))
+    except (OSError, ValueError):
+        pass
 
 
 def save_state():
@@ -185,6 +192,81 @@ def save_state():
 def clip(text, n):
     text = " ".join(str(text or "").split())
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def tool_name(name):
+    """'mcp__claude_ai_Slack__slack_send_message' -> 'slack send message'"""
+    return name.split("__")[-1].replace("_", " ") if name.startswith("mcp__") else name
+
+
+# Only lines that the Slack connector writes itself: it starts each line that a
+# person typed with "> ", so a message cannot give an id a false name.
+SLACK_NAMES = [re.compile(p, re.M) for p in (
+    r"^Channel: (?P<name>#\S+) \((?P<id>[CG]\w+)\)$",
+    r"^(?:=== Message from|From:) (?P<name>.+?) \((?P<id>[UW]\w+)\)",
+    r"^Name: (?P<name>.+)\nUser ID: (?P<id>[UW]\w+)$",
+    r"^\d+\. (?P<name>.+?) - (?P<id>[UW]\w+) - ",
+    r"^Name: (?P<name>#\S+)\nCreator: .*\nCreated: .*\nPermalink: \[link\]\(https://[\w.-]+/archives/(?P<id>[CG]\w+)\)$",
+)]
+SLACK_TOOLS = ("slack_read_channel", "slack_read_thread", "slack_search_users", "slack_search_channels",
+               "slack_send_message_draft")
+
+
+def slack_names(tool, response):
+    """{id: name} found in the result of a Slack tool."""
+    found = {}
+    if tool.split("__")[-1] not in SLACK_TOOLS:
+        return found
+    for block in response if isinstance(response, list) else [{"text": response}]:
+        try:
+            data = json.loads(block["text"])
+            info = data.get("channel_info") or {}
+            if info.get("channel_id") and info.get("name"):
+                found[info["channel_id"]] = ("" if info.get("is_dm") else "#") + info["name"]
+            text = "\n".join(str(data.get(k) or "") for k in ("messages", "results"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        for pattern in SLACK_NAMES:
+            found.update((m["id"], m["name"]) for m in pattern.finditer(text))
+    return found
+
+
+def learn_names(found):
+    with LOCK:
+        if all(NAMES.get(k) == v for k, v in found.items()):
+            return
+        NAMES.update(found)
+        try:
+            with open(NAMES_PATH + ".tmp", "w") as f:
+                json.dump(NAMES, f, ensure_ascii=False)
+            replace_file(NAMES_PATH + ".tmp", NAMES_PATH)
+        except OSError as e:
+            print("could not save names: %r" % (e,), flush=True)
+
+
+def with_names(tool, tool_input):
+    """The input of a Slack tool with the name of the person or channel, not its id."""
+    cid = tool_input.get("channel_id")
+    name = NAMES.get(cid) if isinstance(cid, str) and tool.split("__")[-1].startswith("slack_") else None
+    if not name:
+        return tool_input
+    if any(n == name and k != cid and k[0] == cid[0] for k, n in list(NAMES.items())):     # two have this name
+        name += " (%s)" % cid
+    return {("channel" if name.startswith("#") else "person") if k == "channel_id" else k:
+            name if k == "channel_id" else v for k, v in tool_input.items()}
+
+
+def readable(tool_input):
+    """A tool's input as lines of text: short values first, then each long one
+    under its name, with its own line breaks."""
+    short, long = [], []
+    for key, value in tool_input.items():
+        text = (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)).strip()
+        if "\n" in text or len(text) > 60:
+            long.append(key + ":\n" + text)
+        else:
+            short.append(key + ": " + text)
+    return "\n\n".join((["\n".join(short)] if short else []) + long)
 
 
 def tool_label(name, tool_input):
@@ -203,7 +285,7 @@ def tool_label(name, tool_input):
     if name in ("Agent", "Task"):
         return clip("Agent: " + (ti.get("description") or "working"), 60)
     if name.startswith("mcp__"):
-        return clip("Using " + name.split("__")[1], 60)
+        return clip(tool_name(name).capitalize(), 60)
     return clip("Using " + name, 60)
 
 
@@ -225,7 +307,9 @@ def apply_hook(ev):
     if not sid or not name:
         return
     if name not in ("PermissionRequest", "Notification", "SessionStart") and not ev.get("agent_id"):
-        drop_asks(sid)
+        drop_asks(sid, ev if name in ("PreToolUse", "PostToolUse") else None)
+    if name == "PostToolUse":
+        learn_names(slack_names(str(ev.get("tool_name")), ev.get("tool_response")))
     now = time.time()
     with LOCK:
         if name == "SessionEnd":
@@ -373,7 +457,11 @@ def folder_name(s):
     return os.path.basename(s.get("cwd", "").rstrip("/"))
 
 
-def current_state(cfg, s, now):
+def current_state(cfg, sid, s, now):
+    with WAKE:                  # an open prompt counts even while other tools still run
+        for ask in ASKS.values():
+            if ask["sid"] == sid and not ask["answer"]:
+                return "needs", ask["label"]
     if s["state"] == "working" and now - s.get("updated", now) > cfg["stale_seconds"]:
         return "idle", "No activity for a while"
     return s["state"], s.get("detail", "")
@@ -392,7 +480,7 @@ def sessions_payload(cfg):
         for sid, s in SESSIONS.items():
             if not recent(s, now):
                 continue
-            state, _ = current_state(cfg, s, now)
+            state, _ = current_state(cfg, sid, s, now)
             rows.append({"id": sid, "project": clip(folder_name(s), 24), "state": state,
                          "prompt": clip(s.get("prompt"), 40), "model": s.get("model", ""),
                          "effort": s.get("effort", ""), "updated": s.get("updated", 0)})
@@ -442,7 +530,7 @@ def plain(text, rich=False):
         heading = re.match(r"\s*#{1,6}\s", line)
         if re.fullmatch(r"\s*([|:\- ]*-{3,}[|:\- ]*)", line):       # code fences, rules, table lines
             continue
-        line = re.sub(r"^\s*(#{1,6}|>)\s+", "", line)
+        line = re.sub(r"^\s*(#{1,6}\s+|>\s*)", "", line)
         line = re.sub(r"^(\s*)[-*]\s+", r"\1• ", line)
         if line.lstrip().startswith("|"):
             line = " · ".join(c.strip() for c in line.strip().strip("|").split("|") if c.strip())
@@ -527,15 +615,18 @@ def ask_watch(cfg, ev, timeout=ASK_SECONDS, alive=lambda: True):
     # Known tools show the part that matters; any other shows everything it was given.
     key_part = {"Bash": "command", "Edit": "file_path", "Write": "file_path", "Read": "file_path",
                 "NotebookEdit": "notebook_path", "WebFetch": "url"}.get(ev.get("tool_name"))
-    what = str(ti.get(key_part) or json.dumps(ti, ensure_ascii=False)).strip()
+    what = str(ti.get(key_part) or readable(with_names(str(ev.get("tool_name")), ti))).strip()
     if ev.get("tool_name") in ("Edit", "Write", "NotebookEdit"):
         what += "\n(changes not shown)"
     if ti.get("dangerouslyDisableSandbox"):
         what = "(outside the sandbox)\n" + what
-    ask = {"sid": sid, "tool": str(ev.get("tool_name", "")), "text": what[:ASK_TEXT],
+    name = str(ev.get("tool_name", ""))
+    ask = {"sid": sid, "name": name, "input": ti, "label": clip("Allow: " + tool_label(name, ti), 140),
+           "tool": tool_name(name), "text": what[:ASK_TEXT],
            "cut": max(0, len(what) - ASK_TEXT), "full": what, "sent": 0, "answer": None}
     if questions:
-        ask.update(text=clip(questions[0]["question"], 60), cut=0, questions=questions)
+        ask.update(text=clip(questions[0]["question"], 60), cut=0, questions=questions,
+                   label=clip(questions[0]["question"], 140))
     key = secrets.token_hex(4)
     deadline = time.time() + timeout
     with WAKE:
@@ -551,10 +642,14 @@ def ask_watch(cfg, ev, timeout=ASK_SECONDS, alive=lambda: True):
             ASKS.pop(key, None)
 
 
-def drop_asks(sid):
-    """The prompt was answered on the computer, or the turn moved on."""
+def drop_asks(sid, call=None):
+    """The prompt was answered on the computer, or the turn moved on. `call`: only
+    this tool call moved on; others that run at the same time can still wait."""
     with WAKE:
         for ask in ASKS.values():
+            if call and (call.get("tool_name") != ask["name"] or
+                         ask["name"] != "AskUserQuestion" and call.get("tool_input") != ask["input"]):
+                continue
             if ask["sid"] == sid and not ask["answer"]:
                 ask["answer"] = "gone"
         WAKE.notify_all()
@@ -599,6 +694,14 @@ def read_ask(key, start):
         return part
 
 
+def carry_on(sid):
+    """Answered on the watch: Claude works again, though its tool may take a while."""
+    with LOCK:
+        s = SESSIONS.get(sid)
+        if s and s["state"] == "needs":
+            s.update(state="working", detail="Thinking", since=time.time())
+
+
 def answer_question(key, answers):
     """`answers`: for each question, the numbers of the chosen options, or a text."""
     with WAKE:
@@ -620,6 +723,7 @@ def answer_question(key, answers):
             return {"ok": False, "error": "Unknown answer"}
         ask["answer"] = chosen
         WAKE.notify_all()
+    carry_on(ask["sid"])
     return {"ok": True}
 
 
@@ -635,6 +739,7 @@ def answer_ask(key, behavior):
             return {"ok": False, "error": "Too long to approve here: check it on the computer"}
         ask["answer"] = behavior
         WAKE.notify_all()
+    carry_on(ask["sid"])
     return {"ok": True}
 
 
@@ -691,14 +796,14 @@ def status_payload(cfg, wanted=None):
         usage["as_of"] = ago(now - when) if "five_hour" in usage or "seven_day" in usage else ""
         if not s:
             return {"state": "idle", "detail": "No Claude session yet", "project": "", "elapsed": 0, "usage": usage}
-        state, detail = current_state(cfg, s, now)
-        others = [o for k, o in SESSIONS.items() if k != sid and recent(o, now)]
+        state, detail = current_state(cfg, sid, s, now)
+        others = [current_state(cfg, k, o, now)[0] for k, o in SESSIONS.items() if k != sid and recent(o, now)]
         return {
             "state": state,
             "detail": detail,
             "session": sid,
             "count": len(others) + 1,
-            "others_need": sum(o["state"] == "needs" for o in others),
+            "others_need": others.count("needs"),
             "ask": open_ask(sid) if state == "needs" else None,
             "model": s.get("model", ""),
             "effort": s.get("effort", ""),
@@ -831,7 +936,7 @@ def new_chat(cfg, text):
     return {"ok": True, "new": True, "project": os.path.basename(folder.rstrip("/"))}
 
 
-def wait_for_message(sid, timeout=1200):
+def wait_for_message(sid, timeout=1200, alive=lambda: True):
     """Long-poll used by wait.sh. Returns {"text": ...}, {} on timeout, or
     {"stop": true} when this waiter should exit (a newer one took over, or the
     session ended)."""
@@ -842,14 +947,14 @@ def wait_for_message(sid, timeout=1200):
         WAKE.notify_all()                      # lets an older waiter see it was replaced
         try:
             while True:
-                if GENERATION.get(sid) != mine:
-                    return {"stop": True}
+                if GENERATION.get(sid) != mine or not alive():
+                    return {"stop": True}       # a message then stays queued for the next waiter
                 if INBOX.get(sid):
                     return {"text": "\n\n".join(INBOX.pop(sid))}
                 left = deadline - time.time()
                 if left <= 0:
                     return {}
-                WAKE.wait(left)
+                WAKE.wait(min(2, left))
         finally:
             WAITERS[sid] -= 1
 
@@ -934,7 +1039,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/wait":
             if not self._is_local():
                 return self._send(403, {"error": "local only"})
-            return self._send(200, wait_for_message((q.get("session") or [""])[0]))
+            return self._send(200, wait_for_message((q.get("session") or [""])[0], alive=self._connected))
         self._send(404, {"error": "not found"})
 
     def do_POST(self):

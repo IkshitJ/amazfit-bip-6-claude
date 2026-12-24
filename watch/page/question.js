@@ -7,11 +7,11 @@ import { showToast } from '@zos/interaction'
 import { BasePage } from '@zeppos/zml/base-page'
 import { stayOpen } from '../utils/stay'
 import { box, pick } from '../utils/layout'
-import { textHeight } from '../utils/text'
+import { textHeight, textBox } from '../utils/text'
 import { ask, pageOpened, overBluetooth, openQuestion, setQuestion } from '../utils/ask'
 
 const C = pick(
-  { x: 66, w: 348, top: 76, end: 120, heading: { x: 120, y: 26, w: 240, h: 36 } },
+  { x: 56, w: 372, top: 76, end: 120, heading: { x: 120, y: 26, w: 240, h: 36 } },
   { x: 22, w: 346, top: 56, end: 50, heading: { x: 60, y: 10, w: 270, h: 36 } },
 )
 const OFF = 0x262626
@@ -60,13 +60,17 @@ Page(
       const count = open.questions.length
       this.text({ ...C.heading, text_size: 20 }, (q.header || 'Question') + (count > 1 ? '  ' + (at + 1) + '/' + count : ''), 0xffd23f)
       let y = C.top
-      let h = textHeight(q.question, 22, C.w)
-      this.text({ x: C.x, y, w: C.w, h, text_size: 22 }, q.question, 0xffffff)
+      // Below the first line: a text to check, such as a message.
+      const [title, ...rest] = q.question.split('\n')
+      const body = rest.join('\n').trim()
+      let h = textHeight(title, 28, C.w)
+      this.text({ x: C.x, y, w: C.w, h, text_size: 28 }, title, 0xffffff)
       y += h + 10
+      if (body) y = textBox(C.x, y, C.w, [body]) + 14
       q.options.forEach((o, i) => {
         const inner = C.w - 40
-        const top = textHeight(o.label, 22, inner)
-        const low = o.description ? textHeight(o.description, 17, inner) : 0
+        const top = textHeight(o.label, 28, inner)
+        const low = o.description ? textHeight(o.description, 22, inner) : 0
         h = Math.max(64, top + low + 20)
         const look = (color) => ({ ...box({ x: C.x, y, w: C.w, h, radius: 26 }), text: '', normal_color: color, press_color: 0x4a4a4a })
         const place = { off: look(OFF), on: look(ON) }
@@ -79,8 +83,8 @@ Page(
         }
         const b = createWidget(widget.BUTTON, { ...place.off, click_func: tap })
         const from = y + (h - top - low) / 2
-        this.text({ x: C.x + 20, y: from, w: inner, h: top, text_size: 22 }, o.label, 0xffffff, tap, true)
-        if (low) this.text({ x: C.x + 20, y: from + top, w: inner, h: low, text_size: 17 }, o.description, 0x9a9a9a, tap, true)
+        this.text({ x: C.x + 20, y: from, w: inner, h: top, text_size: 28 }, o.label, 0xffffff, tap, true)
+        if (low) this.text({ x: C.x + 20, y: from + top, w: inner, h: low, text_size: 22 }, o.description, 0x9a9a9a, tap, true)
         y += h + 10
       })
       const button = (label, color, fn) => {

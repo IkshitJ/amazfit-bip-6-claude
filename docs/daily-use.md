@@ -28,6 +28,8 @@ The bridge and the Bluetooth helper start when you log in. If the Mac sleeps, th
 - **Approve / Deny** is off until you turn it on in Settings on the watch.
 - You have 10 minutes to answer a prompt on the watch. After that, answer it on the Mac.
 - You can approve commands of up to 12,000 characters. The buttons are below the full text.
+- A spoken "yes" does not approve an action such as sending a message. Claude then shows a question with **Yes** and **No**. Tap the answer.
+- A Slack prompt shows the name of the person or channel. If the bridge has not seen the name yet, it shows the ID.
 - Edit prompts show the file name, but not the changes. Read important changes on the Mac.
 - Plans need an answer on the Mac.
 - In auto mode, Claude Code can block an action without a prompt that the watch can show. Continue on the Mac.
