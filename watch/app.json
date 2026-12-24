@@ -5,8 +5,8 @@
     "appName": "Claude Remote",
     "appType": "app",
     "version": {
-      "code": 2,
-      "name": "1.1.0"
+      "code": 5,
+      "name": "1.4.0"
     },
     "icon": "icon.png",
     "vender": "community",
@@ -14,7 +14,8 @@
   },
   "permissions": [
     "data:os.device.info",
-    "device:os.local_storage"
+    "device:os.local_storage",
+    "device:os.ble"
   ],
   "runtime": {
     "apiVersion": {
@@ -31,7 +32,12 @@
             "page/index",
             "page/usage",
             "page/settings",
-            "page/replies"
+            "page/replies",
+            "page/sessions",
+            "page/approve",
+            "page/check",
+            "page/answer",
+            "page/question"
           ]
         },
         "app-side": {

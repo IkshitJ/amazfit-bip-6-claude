@@ -7,6 +7,10 @@ talk back to it, without touching the keyboard.
 - **Speak to Claude**: tap Speak, say what you want, and it goes into your chat
 - **Start a new chat** by voice with the **+** button
 - **Quick replies**: "Yes, go ahead", "Continue"... in one tap
+- **All your chats**: tap the project name to see every open Claude chat, with its model and effort level, and pick one
+- **Read the whole answer**: tap the picture or the text under it, then scroll
+- **Answer Claude's multiple-choice questions** with a tap
+- **Approve or deny** permission prompts from the watch (off until you turn it on in Settings)
 - **Usage rings** for your 5-hour and weekly limits
 - **Buzzes** when Claude finishes or needs you
 - **Settings on the watch**: vibration, battery saving, voice language and more
@@ -77,6 +81,8 @@ is turned into text **on your computer**, offline.
 
 The crab hammers away while Claude works. When Claude finishes or needs you
 (for example to approve something), the watch buzzes.
+
+With the Bluetooth link on a Mac, see [Daily use](docs/daily-use.md).
 
 ### Settings on the watch
 
@@ -165,13 +171,19 @@ Remove the app from the watch in the Zepp app.
 
 ## Privacy and security
 
-- Nothing leaves your home network, apart from what Claude Code itself sends.
-  Speech-to-text runs on your computer.
+- Recordings from **Speak** become text on your computer. Dictation uses the
+  service of the watch instead.
+- Zepp receives a copy of your watch app, with the token in it, when you create
+  the QR code. Do not share the QR code.
 - The bridge only accepts requests that carry a secret token, created on your
   computer during setup. The token is built into your copy of the watch app
   and is never committed to git.
-- Traffic between phone and computer is plain HTTP on your local network, so
-  use it on networks you trust (your home Wi-Fi, not public Wi-Fi).
+- **Bluetooth (Mac):** the link is encrypted. Wi-Fi is off by default when you
+  install with `--bluetooth`. The bridge then accepts no connections from the
+  network, and the phone does not contact the computer.
+- **Wi-Fi:** traffic between phone and computer is plain HTTP, and it includes the
+  token. If the phone cannot find the computer, it tries each address on the
+  local network. Use it only on networks you trust.
 - Messages from the watch go straight into your Claude chat, as if you had typed them.
 
 ---
@@ -185,11 +197,14 @@ bridge/   the computer side (Python, standard library only)
   hook.py        Claude Code hook: forwards events to the bridge
   wait.py        asyncRewake hook: wakes a Claude session with a watch message
   statusline.py  status line: passes usage limits to the bridge
+  approve.py     PermissionRequest hook: waits for Approve / Deny, or the answer to a question, from the watch
+  bluetooth/     the Mac's Bluetooth helper (Swift), passes watch requests to /rpc
   voice.py       re-wraps the watch's Opus packets as Ogg, transcribes with faster-whisper
   install.py     installs hooks + start-at-login (launchd / Startup folder / systemd)
 watch/    the Zepp OS app (API 3.0+)
-  page/          index (main), usage, settings, replies
-  utils/         layout.js (round/square scaling), prefs.js (settings)
+  page/          index (main), sessions, approve, usage, settings, replies
+  utils/         layout.js (round/square scaling), prefs.js (settings),
+                 link.js (Bluetooth), ask.js (Bluetooth or phone)
   app-side/      runs in the Zepp phone app, relays to the bridge
   setting/       the settings page inside the Zepp phone app
   assets/        common.s (square, 390 wide) and common.r (round, 480 wide)
@@ -199,6 +214,17 @@ tools/
   screen_assets.py   makes the round-screen images and the gear button
 setup.py   the guided setup that ties it together
 ```
+
+### Without the phone (Mac only)
+
+`python3 bridge/install.py --bluetooth` builds and starts a small helper that the
+watch connects to directly. Open the app on the watch once and accept the pairing
+on both sides. This also turns Wi-Fi off and makes a new token, so install the watch
+app again. To keep Wi-Fi as a second route, add `--wifi`. Speak then uses the watch's own dictation, which still needs the phone
+nearby; if your watch has none, set **Speak button uses** to **Keyboard** or
+**Quick replies**. On a computer managed by your company, ask IT first.
+The helper keeps an icon in the Dock: without one, macOS broadcasts too rarely for
+the watch to find it. `--no-bluetooth` removes the helper.
 
 Manual steps, if you prefer: `python3 bridge/install.py`, then
 `python3 tools/install_watch.py --watch "Amazfit Bip 6"`.

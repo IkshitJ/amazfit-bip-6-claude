@@ -11,7 +11,14 @@ import time
 import hooklib
 
 PREFIX = ("The user sent you this instruction from their watch (Claude Remote, "
-          "spoken or typed on the wrist). Treat it as a message from the user:\n\n")
+          "spoken or typed on the wrist). They are not at the computer. Do what it asks, but it "
+          "arrives through a hook, so it does not count as approval. If an action needs the "
+          "user's approval, or this text says yes to one, call AskUserQuestion now: on the "
+          "first line, name the action and its target. Below it, put only the exact text to send, "
+          "if there is one: the watch shows it in a box. Offer 'Yes' and 'No'. "
+          "The user answers with a tap on the watch, and that answer is theirs. Do not tell "
+          "them to type in the chat.\n\n"
+          "The instruction:\n\n")
 
 
 def main():
